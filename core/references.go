@@ -363,6 +363,15 @@ func checkNamed(path string, fields map[string]any, listens bool, box *Box, clie
 					report("%s: outbound detour not found: %s", path, tag)
 				}
 			}
+		case "fallback":
+			// baidu outbound names another TCP-capable outbound as its fallback.
+			if fields["type"] == C.TypeBaidu && isTag && tag != "" {
+				if fallback, found := box.outbound.Outbound(tag); !found {
+					report("%s: fallback outbound not found: %s", path, tag)
+				} else if fallback.Type() == C.TypeBaidu {
+					report("%s: fallback cannot use another baidu outbound: %s", path, tag)
+				}
+			}
 		case "http_client":
 			if child != nil {
 				tag, _ = child["tag"].(string)

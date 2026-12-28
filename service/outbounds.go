@@ -93,8 +93,12 @@ func checkServerPorts(options json.RawMessage) error {
 		count := 0
 		for _, portRange := range ranges {
 			count++
-			// same defaults as sing-box: an empty start is 0, an empty end 65535
+			// same defaults as sing-box: an empty start is 0, an empty end 65535.
+			// Hysteria uses "from:to" while mieru uses "from-to".
 			first, last, isRange := strings.Cut(portRange, ":")
+			if !isRange {
+				first, last, isRange = strings.Cut(portRange, "-")
+			}
 			from, to := uint64(0), uint64(maxServerPorts-1)
 			var errFrom, errTo error
 			if first != "" {

@@ -109,6 +109,12 @@ func (s *InboundService) GetAll() (*[]map[string]interface{}, error) {
 			}
 			inbData["listen"] = restFields["listen"]
 			inbData["listen_port"] = restFields["listen_port"]
+			if lp, ok := restFields["listen_ports"]; ok {
+				inbData["listen_ports"] = lp
+			}
+			if lpe, ok := restFields["listen_port_end"]; ok {
+				inbData["listen_port_end"] = lpe
+			}
 			if inbound.Type == "shadowtls" {
 				json.Unmarshal(restFields["version"], &shadowtls_version)
 			}
@@ -340,23 +346,28 @@ func (s *InboundService) GetAllConfig(db *gorm.DB, maxUsers int) ([]json.RawMess
 }
 
 // missingUsers tells whether the core is going to reject this inbound for an
-// empty user list, which is the case for naive and ShadowTLS v3 once every
-// client assigned to them is disabled. Nobody can use such an inbound, so it
-// is kept out of the core: passing it on makes the call fail, and makes a
-// core start fail for all the other inbounds as well.
+// empty user list, which is the case for naive, ShadowTLS v3, mieru, and
+// tsubasa (without a shared password) once every client assigned to them is
+// disabled. Nobody can use such an inbound, so it is kept out of the core:
+// passing it on makes the call fail, and makes a core start fail for all the
+// other inbounds as well.
 func (s *InboundService) missingUsers(inboundType string, inboundJson []byte) bool {
-	if inboundType != "naive" && inboundType != "shadowtls" {
+	if inboundType != "naive" && inboundType != "shadowtls" && inboundType != "mieru" && inboundType != "tsubasa" {
 		return false
 	}
 	var inbound struct {
-		Tag     string            `json:"tag"`
-		Version int               `json:"version"`
-		Users   []json.RawMessage `json:"users"`
+		Tag      string            `json:"tag"`
+		Version  int               `json:"version"`
+		Password string            `json:"password"`
+		Users    []json.RawMessage `json:"users"`
 	}
 	if json.Unmarshal(inboundJson, &inbound) != nil || len(inbound.Users) > 0 {
 		return false
 	}
 	if inboundType == "shadowtls" && inbound.Version != 3 {
+		return false
+	}
+	if inboundType == "tsubasa" && inbound.Password != "" {
 		return false
 	}
 	logger.Warning("inbound ", inbound.Tag, " has no enabled client, leaving it out of the core")
@@ -365,7 +376,7 @@ func (s *InboundService) missingUsers(inboundType string, inboundJson []byte) bo
 
 func (s *InboundService) hasUser(inboundType string) bool {
 	switch inboundType {
-	case "mixed", "socks", "http", "shadowsocks", "vmess", "trojan", "naive", "hysteria", "shadowtls", "tuic", "hysteria2", "vless", "anytls", "snell":
+	case "mixed", "socks", "http", "shadowsocks", "vmess", "trojan", "naive", "hysteria", "shadowtls", "tuic", "hysteria2", "vless", "anytls", "snell", "mieru", "tsubasa":
 		return true
 	}
 	return false

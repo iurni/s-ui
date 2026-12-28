@@ -3,6 +3,8 @@ package sub
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 
 	"github.com/alireza0/s-ui/database"
@@ -203,11 +205,28 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 			}
 			userPass = append(userPass, pass)
 			outbound["password"] = strings.Join(userPass, ":")
+		} else if protocol == "mieru" {
+			// Mieru inbound users carry "name" while sing-box mieru outbounds expect "username".
+			if cfg, ok := configs["mieru"].(map[string]interface{}); ok {
+				if user, ok := cfg["username"].(string); ok && user != "" {
+					outbound["username"] = user
+				} else if name, ok := cfg["name"].(string); ok && name != "" {
+					outbound["username"] = name
+				}
+				if pass, ok := cfg["password"].(string); ok && pass != "" {
+					outbound["password"] = pass
+				}
+			}
 		} else { // Other protocols
 			config, _ := configs[protocol].(map[string]interface{})
 			for key, value := range config {
 				if key == "name" || key == "alterId" {
 					continue
+				}
+				if protocol == "tsubasa" && key == "password" {
+					if pass, ok := value.(string); !ok || pass == "" {
+						continue
+					}
 				}
 				if key == "flow" {
 					if inData.TlsId == 0 {
@@ -223,6 +242,11 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 			}
 		}
 
+		var inbOptions map[string]interface{}
+		if protocol == "tsubasa" && len(inData.Options) > 0 {
+			_ = json.Unmarshal(inData.Options, &inbOptions)
+		}
+
 		var addrs []map[string]interface{}
 		err = json.Unmarshal(inData.Addrs, &addrs)
 		if err != nil {
@@ -233,6 +257,9 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 		// addresses have nothing to override.
 		_, viaRealm := outbound["realm"]
 		if len(addrs) == 0 || viaRealm {
+			if protocol == "tsubasa" {
+				applyTsubasaPortRange(outbound, inbOptions)
+			}
 			applyDefaultHost(outbound)
 			tag = util.JoinRemark(clientRemark, tag)
 			takenTags[tag] = true
@@ -255,7 +282,14 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 				server, _ := addr["server"].(string)
 				newOut["server"] = util.NormalizeHost(server)
 				port, _ := addr["server_port"].(float64)
-				newOut["server_port"] = int(port)
+				if protocol == "mieru" && port <= 0 && newOut["server_ports"] != nil {
+					delete(newOut, "server_port")
+				} else {
+					newOut["server_port"] = int(port)
+				}
+				if protocol == "tsubasa" {
+					applyTsubasaPortRange(newOut, inbOptions)
+				}
 
 				// Override TLS
 				if addrTls, ok := addr["tls"].(map[string]interface{}); ok {
@@ -301,6 +335,45 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 		}
 	}
 	return &outbounds, &outTags, nil
+}
+
+// applyTsubasaPortRange expands a tsubasa inbound's listen_port..listen_port_end
+// range into sing-box's outbound `servers` list (host:port entries) when the
+// operator did not already configure custom extra servers.
+func applyTsubasaPortRange(out map[string]interface{}, inbOptions map[string]interface{}) {
+	if len(inbOptions) == 0 {
+		return
+	}
+	if existing, ok := out["servers"].([]interface{}); ok && len(existing) > 0 {
+		return
+	}
+	if existing, ok := out["servers"].([]string); ok && len(existing) > 0 {
+		return
+	}
+	startPort, _ := inbOptions["listen_port"].(float64)
+	endPort, _ := inbOptions["listen_port_end"].(float64)
+	if startPort <= 0 || endPort <= startPort || endPort-startPort > 64 {
+		return
+	}
+	var curPort int
+	switch p := out["server_port"].(type) {
+	case float64:
+		curPort = int(p)
+	case int:
+		curPort = p
+	}
+	if curPort != int(startPort) {
+		return
+	}
+	host, _ := out["server"].(string)
+	if host == "" {
+		return
+	}
+	extra := make([]string, 0, int(endPort-startPort))
+	for p := int(startPort) + 1; p <= int(endPort); p++ {
+		extra = append(extra, net.JoinHostPort(host, strconv.Itoa(p)))
+	}
+	out["servers"] = extra
 }
 
 func (j *JsonService) addDefaultOutbounds(outbounds *[]map[string]interface{}, outTags *[]string) {

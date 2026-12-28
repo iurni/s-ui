@@ -40,6 +40,10 @@ func GetOutbound(uri string, i int) (*map[string]interface{}, string, error) {
 			return parseProxyLink(u, i)
 		case "naive+https", "naive+quic", "http2":
 			return parseNaiveLink(u, i)
+		case "mierus":
+			return parseMieruLink(u, i)
+		case "tsubasa":
+			return parseTsubasaLink(u, i)
 		}
 	}
 	return nil, "", common.NewError("Unsupported link format")
@@ -620,6 +624,213 @@ func parseNaiveLink(u *url.URL, i int) (*map[string]interface{}, string, error) 
 	}
 
 	return &naive, tag, nil
+}
+
+func parseMieruLink(u *url.URL, i int) (*map[string]interface{}, string, error) {
+	host := u.Hostname()
+	if host == "" {
+		return nil, "", common.NewError("Invalid mierus link: missing server")
+	}
+
+	var username, password string
+	if u.User != nil {
+		username = u.User.Username()
+		password, _ = u.User.Password()
+	}
+
+	query := u.Query()
+	rawPorts := query["port"]
+	if len(rawPorts) == 0 && u.Port() != "" {
+		rawPorts = []string{u.Port()}
+	}
+
+	var singlePort int
+	var portRanges []string
+	for _, entry := range rawPorts {
+		for _, part := range strings.Split(entry, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if strings.Contains(part, "-") {
+				portRanges = append(portRanges, part)
+				continue
+			}
+			p, err := strconv.Atoi(part)
+			if err != nil || p < 1 || p > 65535 {
+				return nil, "", common.NewError("Invalid mierus port")
+			}
+			if singlePort == 0 {
+				singlePort = p
+			} else {
+				portRanges = append(portRanges, fmt.Sprintf("%d-%d", p, p))
+			}
+		}
+	}
+	if singlePort == 0 && len(portRanges) == 0 {
+		return nil, "", common.NewError("Invalid mierus link: missing port")
+	}
+
+	transport := "TCP"
+	for _, proto := range query["protocol"] {
+		upper := strings.ToUpper(strings.TrimSpace(proto))
+		if upper == "TCP" || upper == "UDP" {
+			transport = upper
+			break
+		}
+	}
+
+	tag := strings.TrimSpace(query.Get("profile"))
+	if tag == "" {
+		tag = u.Fragment
+	}
+	if tag == "" {
+		tag = host
+	}
+	if i > 0 {
+		tag = fmt.Sprintf("%d.%s", i, tag)
+	}
+
+	outbound := map[string]interface{}{
+		"type":      "mieru",
+		"tag":       tag,
+		"server":    host,
+		"transport": transport,
+		"username":  username,
+		"password":  password,
+	}
+	if singlePort > 0 {
+		outbound["server_port"] = singlePort
+	}
+	if len(portRanges) > 0 {
+		outbound["server_ports"] = portRanges
+	}
+	if mux := strings.TrimSpace(query.Get("multiplexing")); mux != "" {
+		outbound["multiplexing"] = mux
+	}
+	if hm := strings.TrimSpace(query.Get("handshake-mode")); hm != "" {
+		outbound["handshake_mode"] = hm
+	}
+	if mtuStr := strings.TrimSpace(query.Get("mtu")); mtuStr != "" {
+		if mtu, err := strconv.Atoi(mtuStr); err == nil && mtu >= 1280 && mtu <= 1500 {
+			outbound["mtu"] = mtu
+		}
+	}
+	if tp := strings.TrimSpace(query.Get("traffic-pattern")); tp != "" {
+		outbound["traffic_pattern"] = tp
+	}
+
+	return &outbound, tag, nil
+}
+
+func parseTsubasaLink(u *url.URL, i int) (*map[string]interface{}, string, error) {
+	host := u.Hostname()
+	port, err := strconv.Atoi(u.Port())
+	if host == "" || err != nil || port < 1 || port > 65535 {
+		return nil, "", common.NewError("Invalid tsubasa link")
+	}
+
+	query := u.Query()
+	var password string
+	if u.User != nil {
+		password = u.User.Username()
+	}
+	if password == "" {
+		password = query.Get("password")
+	}
+	if password == "" {
+		return nil, "", common.NewError("Invalid tsubasa link: missing password")
+	}
+
+	tag := u.Fragment
+	if tag == "" {
+		tag = net.JoinHostPort(host, u.Port())
+	}
+	if i > 0 {
+		tag = fmt.Sprintf("%d.%s", i, tag)
+	}
+
+	outbound := map[string]interface{}{
+		"type":        "tsubasa",
+		"tag":         tag,
+		"server":      host,
+		"server_port": port,
+		"password":    password,
+	}
+	if transport := strings.ToLower(strings.TrimSpace(query.Get("transport"))); transport != "" {
+		outbound["transport"] = transport
+	}
+	if obfs := query.Get("obfs"); obfs == "1" || strings.EqualFold(obfs, "true") {
+		outbound["obfs"] = true
+		if prefix := strings.ToLower(strings.TrimSpace(query.Get("obfs_prefix"))); prefix != "" {
+			outbound["obfs_prefix"] = prefix
+		}
+	} else if look := strings.ToLower(strings.TrimSpace(query.Get("look"))); look != "" {
+		outbound["look"] = look
+		if lookName := strings.TrimSpace(query.Get("look_name")); lookName != "" {
+			outbound["look_name"] = lookName
+		}
+		if twoKeys := query.Get("two_keys"); twoKeys == "1" || strings.EqualFold(twoKeys, "true") {
+			outbound["two_keys"] = true
+		}
+	}
+	if mtuStr := strings.TrimSpace(query.Get("mtu")); mtuStr != "" {
+		if mtu, err := strconv.Atoi(mtuStr); err == nil && mtu > 0 {
+			outbound["mtu"] = mtu
+		}
+	}
+	if window := strings.TrimSpace(query.Get("window")); window != "" {
+		outbound["window"] = window
+	}
+	if policy := strings.ToLower(strings.TrimSpace(query.Get("policy"))); policy != "" {
+		outbound["policy"] = policy
+	}
+	if fec := query.Get("fec"); fec == "0" || strings.EqualFold(fec, "false") {
+		outbound["fec"] = map[string]interface{}{"enabled": false}
+	}
+	if cc := query.Get("cc"); cc == "1" || strings.EqualFold(cc, "true") {
+		outbound["cc"] = true
+	}
+	if pathsStr := strings.TrimSpace(query.Get("paths")); pathsStr != "" {
+		if paths, err := strconv.Atoi(pathsStr); err == nil && paths > 0 {
+			outbound["paths"] = paths
+		}
+	}
+	if keepalive := strings.TrimSpace(query.Get("keepalive")); keepalive != "" {
+		outbound["keepalive"] = keepalive
+	}
+	if hop := strings.TrimSpace(query.Get("hop")); hop != "" {
+		outbound["hop"] = hop
+	}
+
+	var extraServers []string
+	if portsParam := strings.TrimSpace(query.Get("ports")); portsParam != "" {
+		if startStr, endStr, ok := strings.Cut(portsParam, "-"); ok {
+			startP, err1 := strconv.Atoi(strings.TrimSpace(startStr))
+			endP, err2 := strconv.Atoi(strings.TrimSpace(endStr))
+			if err1 == nil && err2 == nil && startP >= 1 && endP <= 65535 && endP > startP && endP-startP <= 64 {
+				for p := startP; p <= endP; p++ {
+					if p == port {
+						continue
+					}
+					extraServers = append(extraServers, net.JoinHostPort(host, strconv.Itoa(p)))
+				}
+			}
+		}
+	}
+	if serversParam := strings.TrimSpace(query.Get("servers")); serversParam != "" {
+		for _, s := range strings.Split(serversParam, ",") {
+			s = strings.TrimSpace(s)
+			if s != "" {
+				extraServers = append(extraServers, s)
+			}
+		}
+	}
+	if len(extraServers) > 0 {
+		outbound["servers"] = extraServers
+	}
+
+	return &outbound, tag, nil
 }
 
 func getTransport(tp_type string, q *url.Values) map[string]interface{} {
