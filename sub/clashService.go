@@ -293,6 +293,71 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 			if uot, ok := obMap["udp_over_tcp"].(bool); ok && uot {
 				proxy["udp-over-tcp"] = true
 			}
+		case "mieru":
+			proxy["username"] = scalar(obMap["username"])
+			proxy["password"] = scalar(obMap["password"])
+			if transport, ok := obMap["transport"].(string); ok && transport != "" {
+				proxy["transport"] = strings.ToUpper(transport)
+			} else {
+				proxy["transport"] = "TCP"
+			}
+			if mux, ok := obMap["multiplexing"].(string); ok && mux != "" {
+				proxy["multiplexing"] = mux
+			}
+			if hm, ok := obMap["handshake_mode"].(string); ok && hm != "" {
+				proxy["handshake-mode"] = hm
+			}
+			if tp, ok := obMap["traffic_pattern"].(string); ok && tp != "" {
+				proxy["traffic-pattern"] = tp
+			}
+			switch mtu := obMap["mtu"].(type) {
+			case float64:
+				if mtu > 0 {
+					proxy["mtu"] = int(mtu)
+				}
+			case int:
+				if mtu > 0 {
+					proxy["mtu"] = mtu
+				}
+			}
+			var ports []string
+			switch portLists := obMap["server_ports"].(type) {
+			case string:
+				if portLists != "" {
+					ports = append(ports, strings.ReplaceAll(portLists, ":", "-"))
+				}
+			case []interface{}:
+				for _, portItem := range portLists {
+					if portRange, ok := portItem.(string); ok && portRange != "" {
+						ports = append(ports, strings.ReplaceAll(portRange, ":", "-"))
+					}
+				}
+			case []string:
+				for _, portRange := range portLists {
+					if portRange != "" {
+						ports = append(ports, strings.ReplaceAll(portRange, ":", "-"))
+					}
+				}
+			}
+			if len(ports) > 0 {
+				proxy["port-range"] = strings.Join(ports, ",")
+				delete(proxy, "port")
+			}
+			switch port := proxy["port"].(type) {
+			case float64:
+				if port <= 0 {
+					delete(proxy, "port")
+				}
+			case int:
+				if port <= 0 {
+					delete(proxy, "port")
+				}
+			case nil:
+				delete(proxy, "port")
+			}
+			if network, ok := obMap["network"].(string); ok && network != "tcp" {
+				proxy["udp"] = true
+			}
 		default:
 			continue
 		}
@@ -305,6 +370,10 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 				proxy["packet-encoding"] = "xudp"
 			case "trojan", "ss", "socks5", "anytls":
 				proxy["udp"] = true
+			case "mieru":
+				if network, _ := obMap["network"].(string); network != "tcp" {
+					proxy["udp"] = true
+				}
 			}
 		}
 

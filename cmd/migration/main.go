@@ -51,6 +51,18 @@ func MigrateDb() error {
 	fmt.Println("Current version:", currentVersion, "\nDatabase version:", dbVersion)
 
 	if currentVersion == dbVersion {
+		changed, err := ensureCustomProtocolClientConfigs(tx)
+		if err != nil {
+			return fmt.Errorf("custom protocol client config backfill failed: %w", err)
+		}
+		if changed > 0 {
+			if err := tx.Commit().Error; err != nil {
+				return fmt.Errorf("committing custom protocol backfill: %w", err)
+			}
+			committed = true
+			fmt.Println("Migration done!")
+			return nil
+		}
 		fmt.Println("Database is up to date, no need to migrate")
 		return nil
 	}
@@ -122,6 +134,10 @@ func MigrateDb() error {
 		if err := to1_7_0(tx); err != nil {
 			return fmt.Errorf("migration to 1.7.0 failed: %w", err)
 		}
+	}
+
+	if _, err := ensureCustomProtocolClientConfigs(tx); err != nil {
+		return fmt.Errorf("custom protocol client config backfill failed: %w", err)
 	}
 
 	if err := setVersion(tx, currentVersion); err != nil {

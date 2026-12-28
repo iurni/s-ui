@@ -176,6 +176,7 @@ func fetchExternalLink(url string) string {
 var externalNodeTypes = []string{
 	"socks", "http", "shadowsocks", "snell", "vmess", "trojan", "naive", "ssh",
 	"shadowtls", "vless", "anytls", "hysteria", "tuic", "hysteria2",
+	"baidu", "mieru", "tsubasa",
 }
 
 // hostOptions are the fields of those types (dialer, ssh, tls and ech) that

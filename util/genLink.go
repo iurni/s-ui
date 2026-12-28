@@ -12,7 +12,7 @@ import (
 	"github.com/alireza0/s-ui/util/common"
 )
 
-var InboundTypeWithLink = []string{"socks", "http", "mixed", "shadowsocks", "naive", "hysteria", "hysteria2", "anytls", "tuic", "vless", "trojan", "vmess"}
+var InboundTypeWithLink = []string{"socks", "http", "mixed", "shadowsocks", "naive", "hysteria", "hysteria2", "anytls", "tuic", "vless", "trojan", "vmess", "mieru", "tsubasa"}
 
 type LinkParam struct {
 	Key   string
@@ -112,6 +112,10 @@ func LinkGenerator(clientConfig json.RawMessage, i *model.Inbound, hostname stri
 		return trojanLink(userConfig["trojan"], *inbound, Addrs)
 	case "vmess":
 		return vmessLink(userConfig["vmess"], *inbound, Addrs)
+	case "mieru":
+		return mieruLink(userConfig["mieru"], *inbound, Addrs)
+	case "tsubasa":
+		return tsubasaLink(userConfig["tsubasa"], *inbound, Addrs)
 	}
 
 	return []string{}
@@ -633,6 +637,184 @@ func vmessLink(
 
 		uri := fmt.Sprintf("vmess://%s", toBase64(jsonStr))
 		links = append(links, uri)
+	}
+	return links
+}
+
+func mieruLink(
+	userConfig map[string]interface{},
+	inbound map[string]interface{},
+	addrs []map[string]interface{}) []string {
+
+	username := stringOr(userConfig["username"], "")
+	if username == "" {
+		username = stringOr(userConfig["name"], "")
+	}
+	password := stringOr(userConfig["password"], "")
+
+	transport := strings.ToUpper(stringOr(inbound["transport"], "TCP"))
+	if transport == "" {
+		transport = "TCP"
+	}
+
+	var outJson map[string]interface{}
+	if raw, ok := inbound["out_json"].(json.RawMessage); ok && len(raw) > 0 {
+		_ = json.Unmarshal(raw, &outJson)
+	}
+	multiplexing, _ := outJson["multiplexing"].(string)
+	handshakeMode, _ := outJson["handshake_mode"].(string)
+	trafficPattern, _ := inbound["traffic_pattern"].(string)
+	mtu, _ := inbound["mtu"].(float64)
+
+	var listenPorts []string
+	if rawPorts, ok := inbound["listen_ports"].([]interface{}); ok {
+		for _, v := range rawPorts {
+			if s, ok := v.(string); ok {
+				s = strings.TrimSpace(s)
+				if s != "" {
+					listenPorts = append(listenPorts, s)
+				}
+			}
+		}
+	}
+
+	var links []string
+	for _, addr := range addrs {
+		var ports []string
+		if port, _ := addr["server_port"].(float64); port > 0 {
+			ports = append(ports, fmt.Sprintf("%.0f", port))
+		}
+		ports = append(ports, listenPorts...)
+		if len(ports) == 0 {
+			continue
+		}
+
+		params := []LinkParam{
+			{"profile", stringOr(addr["remark"], "")},
+		}
+		for _, p := range ports {
+			params = append(params, LinkParam{"port", p})
+		}
+		for range ports {
+			params = append(params, LinkParam{"protocol", transport})
+		}
+		if multiplexing != "" {
+			params = append(params, LinkParam{"multiplexing", multiplexing})
+		}
+		if handshakeMode != "" {
+			params = append(params, LinkParam{"handshake-mode", handshakeMode})
+		}
+		if mtu > 0 {
+			params = append(params, LinkParam{"mtu", fmt.Sprintf("%.0f", mtu)})
+		}
+		if trafficPattern != "" {
+			params = append(params, LinkParam{"traffic-pattern", trafficPattern})
+		}
+
+		u := url.URL{
+			Scheme:   "mierus",
+			User:     url.UserPassword(username, password),
+			Host:     HostForURI(stringOr(addr["server"], "")),
+			RawQuery: encodeParams(params),
+		}
+		links = append(links, u.String())
+	}
+	return links
+}
+
+func tsubasaLink(
+	userConfig map[string]interface{},
+	inbound map[string]interface{},
+	addrs []map[string]interface{}) []string {
+
+	password := stringOr(userConfig["password"], "")
+	if password == "" {
+		password = stringOr(inbound["password"], "")
+	}
+
+	var outJson map[string]interface{}
+	if raw, ok := inbound["out_json"].(json.RawMessage); ok && len(raw) > 0 {
+		_ = json.Unmarshal(raw, &outJson)
+	}
+
+	transport := strings.ToLower(stringOr(inbound["transport"], ""))
+	obfs := boolOr(inbound["obfs"])
+	obfsPrefix := stringOr(inbound["obfs_prefix"], "")
+	mtu, _ := inbound["mtu"].(float64)
+	window := stringOr(inbound["window"], "")
+	policy := stringOr(inbound["policy"], "")
+	cc := boolOr(inbound["cc"])
+	listenPortEnd, _ := inbound["listen_port_end"].(float64)
+	listenPort, _ := inbound["listen_port"].(float64)
+
+	fecDisabled := false
+	if fec, ok := inbound["fec"].(map[string]interface{}); ok {
+		if enabled, ok := fec["enabled"].(bool); ok && !enabled {
+			fecDisabled = true
+		}
+	}
+
+	look, _ := outJson["look"].(string)
+	lookName, _ := outJson["look_name"].(string)
+	twoKeys := boolOr(outJson["two_keys"])
+	paths, _ := outJson["paths"].(float64)
+	keepalive, _ := outJson["keepalive"].(string)
+	hop, _ := outJson["hop"].(string)
+
+	var links []string
+	for _, addr := range addrs {
+		port, _ := addr["server_port"].(float64)
+		if port <= 0 {
+			continue
+		}
+		var params []LinkParam
+		if transport != "" && transport != "udp" {
+			params = append(params, LinkParam{"transport", transport})
+		}
+		if obfs {
+			params = append(params, LinkParam{"obfs", "1"})
+			if obfsPrefix != "" && obfsPrefix != "none" {
+				params = append(params, LinkParam{"obfs_prefix", obfsPrefix})
+			}
+		} else if look != "" {
+			params = append(params, LinkParam{"look", look})
+			if lookName != "" {
+				params = append(params, LinkParam{"look_name", lookName})
+			}
+			if twoKeys {
+				params = append(params, LinkParam{"two_keys", "1"})
+			}
+		}
+		if listenPortEnd > listenPort && listenPort > 0 && port == listenPort {
+			params = append(params, LinkParam{"ports", fmt.Sprintf("%.0f-%.0f", listenPort, listenPortEnd)})
+		}
+		if mtu > 0 {
+			params = append(params, LinkParam{"mtu", fmt.Sprintf("%.0f", mtu)})
+		}
+		if window != "" && window != "0-0" {
+			params = append(params, LinkParam{"window", window})
+		}
+		if policy != "" && policy != "auto" {
+			params = append(params, LinkParam{"policy", policy})
+		}
+		if fecDisabled {
+			params = append(params, LinkParam{"fec", "0"})
+		}
+		if cc {
+			params = append(params, LinkParam{"cc", "1"})
+		}
+		if paths > 1 {
+			params = append(params, LinkParam{"paths", fmt.Sprintf("%.0f", paths)})
+		}
+		if keepalive != "" {
+			params = append(params, LinkParam{"keepalive", keepalive})
+		}
+		if hop != "" {
+			params = append(params, LinkParam{"hop", hop})
+		}
+
+		links = append(links, linkURL("tsubasa", url.User(password),
+			stringOr(addr["server"], ""), port, params, stringOr(addr["remark"], "")))
 	}
 	return links
 }

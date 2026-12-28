@@ -59,6 +59,14 @@ func inboundUserNames(options any) (map[string]struct{}, bool) {
 		for _, user := range options.Users {
 			add(user.Name)
 		}
+	case *option.MieruInboundOptions:
+		for _, user := range options.Users {
+			add(user.Name)
+		}
+	case *option.TsubasaInboundOptions:
+		for _, user := range options.Users {
+			add(user.Name)
+		}
 	case *option.NaiveInboundOptions:
 		addAuth(options.Users)
 	case *option.HTTPMixedInboundOptions:

@@ -62,6 +62,10 @@ func FillOutJson(i *model.Inbound, hostname string) error {
 		trojanOut(&outJson, *inbound)
 	case "vmess":
 		vmessOut(&outJson, *inbound)
+	case "mieru":
+		mieruOut(&outJson, *inbound)
+	case "tsubasa":
+		tsubasaOut(&outJson, *inbound)
 	default:
 		for key := range outJson {
 			delete(outJson, key)
@@ -328,5 +332,88 @@ func vmessOut(out *map[string]interface{}, inbound map[string]interface{}) {
 	delete(*out, "transport")
 	if transport, ok := inbound["transport"]; ok {
 		(*out)["transport"] = transport
+	}
+}
+
+func mieruOut(out *map[string]interface{}, inbound map[string]interface{}) {
+	delete(*out, "server_ports")
+	delete(*out, "transport")
+	delete(*out, "mtu")
+	delete(*out, "traffic_pattern")
+
+	if port, ok := (*out)["server_port"].(float64); !ok || port <= 0 {
+		delete(*out, "server_port")
+	}
+	if listenPorts, ok := inbound["listen_ports"].([]interface{}); ok && len(listenPorts) > 0 {
+		(*out)["server_ports"] = listenPorts
+	}
+	if transport, ok := inbound["transport"].(string); ok && transport != "" {
+		(*out)["transport"] = transport
+	}
+	if mtu, ok := inbound["mtu"].(float64); ok && mtu > 0 {
+		(*out)["mtu"] = mtu
+	}
+	if tp, ok := inbound["traffic_pattern"].(string); ok && tp != "" {
+		(*out)["traffic_pattern"] = tp
+	}
+}
+
+func tsubasaOut(out *map[string]interface{}, inbound map[string]interface{}) {
+	delete(*out, "password")
+	delete(*out, "transport")
+	delete(*out, "obfs")
+	delete(*out, "obfs_prefix")
+	delete(*out, "mtu")
+	delete(*out, "window")
+	delete(*out, "policy")
+	delete(*out, "fec")
+	delete(*out, "cc")
+	delete(*out, "no_tail_repair")
+	delete(*out, "reorder")
+	delete(*out, "reorder_hold")
+	delete(*out, "reorder_depth")
+
+	if password, ok := inbound["password"].(string); ok && password != "" {
+		(*out)["password"] = password
+	}
+	if transport, ok := inbound["transport"].(string); ok && transport != "" {
+		(*out)["transport"] = transport
+	}
+	if obfs, ok := inbound["obfs"].(bool); ok && obfs {
+		(*out)["obfs"] = true
+		// obfs and look are mutually exclusive on tsubasa outbounds.
+		delete(*out, "look")
+		delete(*out, "look_name")
+		delete(*out, "two_keys")
+		if prefix, ok := inbound["obfs_prefix"].(string); ok && prefix != "" {
+			(*out)["obfs_prefix"] = prefix
+		}
+	}
+	if mtu, ok := inbound["mtu"].(float64); ok && mtu > 0 {
+		(*out)["mtu"] = mtu
+	}
+	if window, ok := inbound["window"].(string); ok && window != "" {
+		(*out)["window"] = window
+	}
+	if policy, ok := inbound["policy"].(string); ok && policy != "" {
+		(*out)["policy"] = policy
+	}
+	if fec, ok := inbound["fec"]; ok && fec != nil {
+		(*out)["fec"] = fec
+	}
+	if cc, ok := inbound["cc"].(bool); ok && cc {
+		(*out)["cc"] = true
+	}
+	if noTailRepair, ok := inbound["no_tail_repair"].(bool); ok && noTailRepair {
+		(*out)["no_tail_repair"] = true
+	}
+	if reorder, ok := inbound["reorder"].(bool); ok {
+		(*out)["reorder"] = reorder
+	}
+	if reorderHold, ok := inbound["reorder_hold"].(string); ok && reorderHold != "" {
+		(*out)["reorder_hold"] = reorderHold
+	}
+	if reorderDepth, ok := inbound["reorder_depth"].(float64); ok && reorderDepth > 0 {
+		(*out)["reorder_depth"] = reorderDepth
 	}
 }

@@ -3,6 +3,7 @@ package sub
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/alireza0/s-ui/logger"
@@ -170,6 +171,19 @@ func (s *LinkService) addClientInfo(uri string, clientInfo string) string {
 			return uri
 		}
 		return "vmess://" + util.ByteToB64Str(result)
+	case "mierus":
+		u, err := url.Parse(uri)
+		if err != nil {
+			return uri
+		}
+		if u.Fragment != "" {
+			u.Fragment += clientInfo
+			return u.String()
+		}
+		q := u.Query()
+		q.Set("profile", q.Get("profile")+clientInfo)
+		u.RawQuery = q.Encode()
+		return u.String()
 	default:
 		return uri + clientInfo
 	}
