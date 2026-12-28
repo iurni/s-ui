@@ -96,11 +96,12 @@ func (s *InboundService) GetAll() (*[]map[string]interface{}, error) {
 		var shadowtls_version uint
 		ss_managed := false
 		inbData := map[string]interface{}{
-			"id":     inbound.Id,
-			"type":   inbound.Type,
-			"tag":    inbound.Tag,
-			"enable": inbound.Enable,
-			"tls_id": inbound.TlsId,
+			"id":           inbound.Id,
+			"type":         inbound.Type,
+			"tag":          inbound.Tag,
+			"enable":       inbound.Enable,
+			"traffic_rate": inbound.TrafficRate,
+			"tls_id":       inbound.TlsId,
 		}
 		if inbound.Options != nil {
 			var restFields map[string]json.RawMessage
@@ -180,10 +181,16 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			if !inbound.EnableSet {
 				inbound.Enable = old.Enable
 			}
+			if !inbound.TrafficRateSet {
+				inbound.TrafficRate = old.TrafficRate
+			}
 			err = checkRuleSelectors(tx, "inbound", "inbound", oldTag, inbound.Tag)
 			if err != nil {
 				return err
 			}
+		}
+		if err = validateTrafficRate(inbound.TrafficRate); err != nil {
+			return err
 		}
 
 		err = util.FillOutJson(&inbound, hostname)
@@ -191,9 +198,11 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			return err
 		}
 
-		// Create skips a false bool for the column default and reads the
-		// default back into the struct, so the flag is kept and set after it
+		// Create skips a false bool or zero float for the column default and reads the
+		// default back into the struct, so those values are applied explicitly after it.
 		enable := inbound.Enable
+		trafficRate := inbound.TrafficRate
+		trafficRateSet := inbound.TrafficRateSet
 		err = tx.Save(&inbound).Error
 		if err != nil {
 			return err
@@ -201,6 +210,13 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		if act == "new" && !enable {
 			inbound.Enable = false
 			err = tx.Model(model.Inbound{}).Where("id = ?", inbound.Id).Update("enable", false).Error
+			if err != nil {
+				return err
+			}
+		}
+		if act == "new" && trafficRateSet && trafficRate == 0 {
+			inbound.TrafficRate = 0
+			err = tx.Model(model.Inbound{}).Where("id = ?", inbound.Id).Update("traffic_rate", 0).Error
 			if err != nil {
 				return err
 			}

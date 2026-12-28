@@ -36,12 +36,26 @@ type StatsService struct {
 }
 
 func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error {
+	_, err := s.SaveStatsCheckDeplete(enableTraffic, bucketSeconds)
+	return err
+}
+
+// SaveStatsCheckDeplete drains the core's counters, applies the configured
+// billing mode and inbound/outbound multipliers, records NIC calibration
+// deltas, commits user traffic, and reports whether any user who had traffic
+// in this cycle just crossed their volume quota.
+func (s *StatsService) SaveStatsCheckDeplete(enableTraffic bool, bucketSeconds int64) (bool, error) {
 	if corePtr == nil {
-		return nil
+		return false, nil
 	}
 	// Not only when the core runs: a start that failed can have relayed client
 	// traffic first, and the core keeps those counters until they are collected.
-	return s.saveDrained(corePtr.DrainStats(), enableTraffic, bucketSeconds)
+	drained := corePtr.DrainTraffic()
+	db := database.GetDB()
+	policy := loadBillingPolicy(db)
+	billed, rawUserTotal, billedUserTotal := applyTrafficBilling(drained, policy)
+	recordCalibrationSample(db, rawUserTotal, billedUserTotal)
+	return s.saveDrained(billed, enableTraffic, bucketSeconds)
 }
 
 // saveStoppedStats charges the traffic a core instance counted after the last
@@ -52,8 +66,15 @@ func (s *StatsService) saveStoppedStats(box *core.Box) error {
 	if box == nil || box.SessionTracker() == nil {
 		return nil
 	}
-	drained := *box.SessionTracker().GetStats()
-	if len(drained) == 0 {
+	drained := box.SessionTracker().GetStatsWithSamples()
+	if len(drained.Stats) == 0 && len(drained.UserSamples) == 0 {
+		return nil
+	}
+	db := database.GetDB()
+	policy := loadBillingPolicy(db)
+	billed, rawUserTotal, billedUserTotal := applyTrafficBilling(drained, policy)
+	recordCalibrationSample(db, rawUserTotal, billedUserTotal)
+	if len(billed) == 0 {
 		return nil
 	}
 	// Read again here: the stats job got these two settings when it started.
@@ -67,15 +88,18 @@ func (s *StatsService) saveStoppedStats(box *core.Box) error {
 		// The counters are already zero, so the rows are kept for the next
 		// cycle, the same way a failed commit keeps them.
 		statsMu.Lock()
-		pendingStats = append(pendingStats, drained...)
+		pendingStats = append(pendingStats, billed...)
 		statsMu.Unlock()
 		return err
 	}
-	return s.saveDrained(drained, trafficAge > 0, bucketSeconds)
+	_, err = s.saveDrained(billed, trafficAge > 0, bucketSeconds)
+	return err
 }
 
-// saveDrained commits traffic that was drained from a core's counters.
-func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bucketSeconds int64) error {
+// saveDrained commits traffic that was drained from a core's counters and
+// reports whether any active client updated in this batch now exceeds their
+// configured volume quota.
+func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bucketSeconds int64) (hasDepleted bool, err error) {
 	statsMu.Lock()
 	// Anything a previous cycle could not commit goes in ahead of this one,
 	// folded so a run of failed cycles cannot grow it without bound (#1294).
@@ -88,19 +112,20 @@ func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bu
 		statsMu.Lock()
 		onlineResources = online
 		statsMu.Unlock()
-		return nil
+		return false, nil
 	}
 
-	var err error
 	db := database.GetDB()
 	tx := db.Begin()
 	defer func() {
 		if err == nil {
 			if cErr := tx.Commit().Error; cErr != nil {
 				err = cErr
+				hasDepleted = false
 			}
 		} else {
 			tx.Rollback()
+			hasDepleted = false
 		}
 		statsMu.Lock()
 		if err != nil {
@@ -150,7 +175,9 @@ func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bu
 		}
 	}
 
+	updatedUsers := make([]string, 0, len(userTraffic))
 	for name, t := range userTraffic {
+		updatedUsers = append(updatedUsers, name)
 		update := map[string]interface{}{"online_at": now}
 		if t.up > 0 {
 			update["up"] = gorm.Expr("up + ?", t.up)
@@ -160,12 +187,20 @@ func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bu
 		}
 		err = tx.Model(model.Client{}).Where("name = ?", name).Updates(update).Error
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 
+	var depletedCount int64
+	if len(updatedUsers) > 0 {
+		_ = tx.Model(&model.Client{}).
+			Where("enable = true AND volume > 0 AND up + down > volume AND name IN ?", updatedUsers).
+			Count(&depletedCount).Error
+	}
+	hasDepleted = depletedCount > 0
+
 	if !enableTraffic {
-		return nil
+		return hasDepleted, nil
 	}
 
 	// Round each sample down to its bucket and upsert, so all 10s cycles within
@@ -185,7 +220,10 @@ func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bu
 		Columns:   []clause.Column{{Name: "resource"}, {Name: "tag"}, {Name: "date_time"}, {Name: "direction"}},
 		DoUpdates: clause.Assignments(map[string]interface{}{"traffic": gorm.Expr("stats.traffic + excluded.traffic")}),
 	}).CreateInBatches(&batch, statsInsertBatch).Error
-	return err
+	if err != nil {
+		return false, err
+	}
+	return hasDepleted, nil
 }
 
 // Rows per INSERT, well under SQLite's 32766 bound variables at 5 per row, so

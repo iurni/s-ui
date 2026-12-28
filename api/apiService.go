@@ -470,6 +470,14 @@ func (a *ApiService) ResetTraffic(c *gin.Context) {
 	jsonMsg(c, "resetTraffic", err)
 }
 
+func (a *ApiService) ResetCalibration(c *gin.Context) {
+	if err := a.StatsService.ResetTrafficCalibration(); err != nil {
+		jsonMsg(c, "resetCalibration", err)
+		return
+	}
+	jsonObj(c, a.ServerService.GetTrafficCalibration(), nil)
+}
+
 func (a *ApiService) LinkConvert(c *gin.Context) {
 	link := c.Request.FormValue("link")
 	result, _, err := util.GetOutbound(link, 0)

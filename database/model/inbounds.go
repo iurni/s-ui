@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
 )
 
 type Inbound struct {
@@ -11,6 +12,12 @@ type Inbound struct {
 	Enable bool   `json:"enable" form:"enable" gorm:"default:true"`
 	// EnableSet reports whether the decoded JSON gave the switch as a boolean
 	EnableSet bool `json:"-" form:"-" gorm:"-"`
+
+	// TrafficRate is the billing multiplier applied to traffic arriving through
+	// this inbound (1 = normal, 0 = free, e.g. 1.25 for FEC overhead). It is
+	// panel metadata and never emitted into sing-box config JSON.
+	TrafficRate    float64 `json:"traffic_rate" form:"traffic_rate" gorm:"default:1;not null"`
+	TrafficRateSet bool    `json:"-" form:"-" gorm:"-"`
 
 	// Foreign key to tls table
 	TlsId uint `json:"tls_id" form:"tls_id"`
@@ -47,6 +54,20 @@ func (i *Inbound) UnmarshalJSON(data []byte) error {
 		i.EnableSet = true
 	}
 	delete(raw, "enable")
+
+	i.TrafficRate = 1
+	i.TrafficRateSet = false
+	if rawRate, exists := raw["traffic_rate"]; exists {
+		if rawRate != nil {
+			val, ok := rawRate.(float64)
+			if !ok {
+				return fmt.Errorf("invalid traffic_rate")
+			}
+			i.TrafficRate = val
+			i.TrafficRateSet = true
+		}
+		delete(raw, "traffic_rate")
+	}
 
 	// TlsId
 	if val, exists := raw["tls_id"].(float64); exists {
@@ -99,6 +120,7 @@ func (i Inbound) MarshalFull() (*map[string]interface{}, error) {
 	combined["type"] = i.Type
 	combined["tag"] = i.Tag
 	combined["enable"] = i.Enable
+	combined["traffic_rate"] = i.TrafficRate
 	combined["tls_id"] = i.TlsId
 	combined["addrs"] = i.Addrs
 	combined["out_json"] = i.OutJson

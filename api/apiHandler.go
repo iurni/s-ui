@@ -54,6 +54,8 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.SetMaintenance(c)
 	case "resetTraffic":
 		a.ApiService.ResetTraffic(c)
+	case "resetCalibration":
+		a.ApiService.ResetCalibration(c)
 	case "linkConvert":
 		a.ApiService.LinkConvert(c)
 	case "subConvert":

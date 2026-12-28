@@ -31,9 +31,10 @@ type Core struct {
 	starting    *Box
 	cancelStart context.CancelCauseFunc
 	// Rows drained from instances that failed to start, waiting for the next
-	// DrainStats. Such an instance is never published, and its counters exist
-	// nowhere else once it is dropped.
-	orphanStats []model.Stats
+	// DrainStats/DrainTraffic. Such an instance is never published, and its
+	// counters exist nowhere else once it is dropped.
+	orphanStats       []model.Stats
+	orphanUserSamples []UserTrafficSample
 
 	// Carries the protocol registries. Built once in NewCore and never
 	// reassigned, so it needs no lock.
@@ -171,9 +172,10 @@ func (c *Core) Start(sbConfig []byte) error {
 		// instance -- the earlier ones have carried client traffic already.
 		// Their counters are saved here; otherwise those bytes are billed to no
 		// one, again on every retry of the watchdog.
-		orphan := *instance.SessionTracker().GetStats()
+		orphan := instance.SessionTracker().GetStatsWithSamples()
 		c.mu.Lock()
-		c.orphanStats = append(c.orphanStats, orphan...)
+		c.orphanStats = append(c.orphanStats, orphan.Stats...)
+		c.orphanUserSamples = append(c.orphanUserSamples, orphan.UserSamples...)
 		c.mu.Unlock()
 		return startError(ctx, err)
 	}
@@ -188,9 +190,10 @@ func (c *Core) Start(sbConfig []byte) error {
 		// taken back under the lock first, closed afterwards. What it counted
 		// since the last stats run is kept, as for a start that failed sooner.
 		_ = c.Stop()
-		orphan := *instance.SessionTracker().GetStats()
+		orphan := instance.SessionTracker().GetStatsWithSamples()
 		c.mu.Lock()
-		c.orphanStats = append(c.orphanStats, orphan...)
+		c.orphanStats = append(c.orphanStats, orphan.Stats...)
+		c.orphanUserSamples = append(c.orphanUserSamples, orphan.UserSamples...)
 		c.mu.Unlock()
 		return startError(ctx, err)
 	}
@@ -236,16 +239,29 @@ func (c *Core) CancelStart() {
 // reads, so the rows belong to the caller from then on. The core need not be
 // running: the leftovers of a failed start are owed precisely while it is down.
 func (c *Core) DrainStats() []model.Stats {
+	return c.DrainTraffic().Stats
+}
+
+// DrainTraffic returns both aggregate resource stats and per-(user, inbound,
+// outbound) raw traffic samples drained from the running instance and any
+// failed starts.
+func (c *Core) DrainTraffic() DrainedStats {
 	c.mu.Lock()
-	stats := c.orphanStats
+	drained := DrainedStats{
+		Stats:       c.orphanStats,
+		UserSamples: c.orphanUserSamples,
+	}
 	c.orphanStats = nil
+	c.orphanUserSamples = nil
 	instance := c.instance
 	c.mu.Unlock()
 
 	if instance != nil && instance.SessionTracker() != nil {
-		stats = append(stats, *instance.SessionTracker().GetStats()...)
+		live := instance.SessionTracker().GetStatsWithSamples()
+		drained.Stats = append(drained.Stats, live.Stats...)
+		drained.UserSamples = append(drained.UserSamples, live.UserSamples...)
 	}
-	return stats
+	return drained
 }
 
 // Stop detaches the instance under the lock and closes it outside, since

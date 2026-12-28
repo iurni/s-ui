@@ -78,6 +78,8 @@ func (s *ServerService) GetStatus(request string) *map[string]interface{} {
 			status["sbd"] = s.GetSingboxInfo()
 		case "db":
 			status["db"] = s.GetDatabaseInfo()
+		case "cal":
+			status["cal"] = s.GetTrafficCalibration()
 		}
 	}
 	return &status

@@ -57,11 +57,12 @@ var defaultConfig = `{
 // that stops or starts the core alongside writing the flag, and letting it
 // through here would leave the two disagreeing.
 var protectedSettings = map[string]bool{
-	"secret":          true,
-	"config":          true,
-	"version":         true,
-	"globalResetLast": true,
-	"maintenance":     true,
+	"secret":             true,
+	"config":             true,
+	"version":            true,
+	"globalResetLast":    true,
+	"maintenance":        true,
+	"trafficCalibration": true,
 }
 
 var defaultValueMap = map[string]string{
@@ -76,6 +77,9 @@ var defaultValueMap = map[string]string{
 	"sessionMaxAge":      "0",
 	"trustedProxies":     DefaultTrustedProxies,
 	"trafficAge":         "30",
+	"trafficBillingMode": BillingModeOneWay,
+	"trafficNic":         "",
+	"trafficCalibration": "",
 	"statsBucketSeconds": "60",
 	"timeLocation":       "Asia/Tehran",
 	"subListen":          "",
@@ -632,6 +636,12 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 				if err = tx.Model(model.Setting{}).Where("key = ?", "globalResetLast").Update("value", "0").Error; err != nil {
 					return err
 				}
+			}
+		}
+
+		if key == "trafficBillingMode" {
+			if obj != BillingModeOneWay && obj != BillingModeTwoWay {
+				return common.NewError("invalid trafficBillingMode <", obj, ">: must be one_way or two_way")
 			}
 		}
 

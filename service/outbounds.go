@@ -25,9 +25,10 @@ func (o *OutboundService) GetAll() (*[]map[string]interface{}, error) {
 	var data []map[string]interface{}
 	for _, outbound := range outbounds {
 		outData := map[string]interface{}{
-			"id":   outbound.Id,
-			"type": outbound.Type,
-			"tag":  outbound.Tag,
+			"id":           outbound.Id,
+			"type":         outbound.Type,
+			"tag":          outbound.Tag,
+			"traffic_rate": outbound.TrafficRate,
 		}
 		if outbound.Options != nil {
 			var restFields map[string]json.RawMessage
@@ -145,9 +146,14 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		var oldTag string
 		if act == "edit" {
 			// An edit needs its row: tx.Save would insert a deleted outbound again
-			err = tx.Model(model.Outbound{}).Select("tag").Where("id = ?", outbound.Id).First(&oldTag).Error
+			var old model.Outbound
+			err = tx.Model(model.Outbound{}).Select("tag, traffic_rate").Where("id = ?", outbound.Id).First(&old).Error
 			if err != nil {
 				return err
+			}
+			oldTag = old.Tag
+			if !outbound.TrafficRateSet {
+				outbound.TrafficRate = old.TrafficRate
 			}
 			if oldTag != outbound.Tag {
 				err = checkRouteReferences(tx, "outbound", oldTag)
@@ -155,6 +161,9 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 					return err
 				}
 			}
+		}
+		if err = validateTrafficRate(outbound.TrafficRate); err != nil {
+			return err
 		}
 
 		if corePtr.IsRunning() {
@@ -177,9 +186,18 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
+		trafficRate := outbound.TrafficRate
+		trafficRateSet := outbound.TrafficRateSet
 		err = tx.Save(&outbound).Error
 		if err != nil {
 			return err
+		}
+		if act == "new" && trafficRateSet && trafficRate == 0 {
+			outbound.TrafficRate = 0
+			err = tx.Model(model.Outbound{}).Where("id = ?", outbound.Id).Update("traffic_rate", 0).Error
+			if err != nil {
+				return err
+			}
 		}
 	case "del":
 		var tag string

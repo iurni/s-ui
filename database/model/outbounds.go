@@ -1,12 +1,21 @@
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 type Outbound struct {
 	Id      uint            `json:"id" form:"id" gorm:"primaryKey;autoIncrement"`
 	Type    string          `json:"type" form:"type"`
 	Tag     string          `json:"tag" form:"tag" gorm:"unique"`
 	Options json.RawMessage `json:"-" form:"-"`
+
+	// TrafficRate is the billing multiplier applied to traffic leaving through
+	// this outbound (1 = normal, 0 = free). Panel metadata only; never emitted
+	// into sing-box config JSON.
+	TrafficRate    float64 `json:"traffic_rate" form:"traffic_rate" gorm:"default:1;not null"`
+	TrafficRateSet bool    `json:"-" form:"-" gorm:"-"`
 }
 
 func (o *Outbound) UnmarshalJSON(data []byte) error {
@@ -25,6 +34,20 @@ func (o *Outbound) UnmarshalJSON(data []byte) error {
 	delete(raw, "type")
 	o.Tag, _ = raw["tag"].(string)
 	delete(raw, "tag")
+
+	o.TrafficRate = 1
+	o.TrafficRateSet = false
+	if rawRate, exists := raw["traffic_rate"]; exists {
+		if rawRate != nil {
+			val, ok := rawRate.(float64)
+			if !ok {
+				return fmt.Errorf("invalid traffic_rate")
+			}
+			o.TrafficRate = val
+			o.TrafficRateSet = true
+		}
+		delete(raw, "traffic_rate")
+	}
 
 	// Remaining fields
 	o.Options, err = json.MarshalIndent(raw, "", "  ")

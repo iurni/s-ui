@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"net"
-	"sync/atomic"
 
 	"github.com/alireza0/s-ui/core/usersession"
 
@@ -73,25 +72,26 @@ func entersBeforeRouting(metadata adapter.InboundContext) bool {
 	return metadata.User != ""
 }
 
-// enteredFor reports whether the connection ctx belongs to came out of an
-// inbound where the same user is already charged for it.
-func enteredFor(ctx context.Context, user string) bool {
+// enteredOuter reports the outer inbound tag when the connection ctx belongs to
+// came out of an inbound where the same user is already charged for it.
+func enteredOuter(ctx context.Context, user string) (string, bool) {
 	switch outer := ctx.Value(enteredSessionKey{}).(type) {
 	case *sessionConn:
-		return outer.session.User == user
+		if outer.session.User == user {
+			if outer.billingInbound != "" {
+				return outer.billingInbound, true
+			}
+			return outer.session.Inbound, true
+		}
 	case *sessionPacketConn:
-		return outer.session.User == user
+		if outer.session.User == user {
+			if outer.billingInbound != "" {
+				return outer.billingInbound, true
+			}
+			return outer.session.Inbound, true
+		}
 	}
-	return false
-}
-
-// withoutUserCounter drops the user's aggregate, which newSession appends
-// last, for a connection an outer inbound already charges to the same user.
-func withoutUserCounter(ctx context.Context, user string, readCounter, writeCounter []*atomic.Int64) ([]*atomic.Int64, []*atomic.Int64) {
-	if enteredFor(ctx, user) {
-		return readCounter[:len(readCounter)-1], writeCounter[:len(writeCounter)-1]
-	}
-	return readCounter, writeCounter
+	return "", false
 }
 
 // enterConnection returns letIn false, having entered nothing, for a user the
@@ -100,12 +100,13 @@ func (t *SessionTracker) enterConnection(ctx context.Context, conn net.Conn, met
 	if !entersBeforeRouting(metadata) {
 		return ctx, conn, true
 	}
-	session, readCounter, writeCounter := t.newSession(metadata, nil, nil, N.NetworkTCP)
-	readCounter, writeCounter = withoutUserCounter(ctx, metadata.User, readCounter, writeCounter)
+	outerInbound, skipUser := enteredOuter(ctx, metadata.User)
+	session, readCounter, writeCounter := t.newSession(metadata, nil, nil, N.NetworkTCP, skipUser)
 	tracked := &sessionConn{
-		ExtendedConn: bufio.NewInt64CounterConn(conn, readCounter, writeCounter),
-		tracker:      t,
-		session:      session,
+		ExtendedConn:   bufio.NewInt64CounterConn(conn, readCounter, writeCounter),
+		tracker:        t,
+		session:        session,
+		billingInbound: outerInbound,
 	}
 	if !t.enter(session, tracked) {
 		return ctx, conn, false
@@ -117,12 +118,13 @@ func (t *SessionTracker) enterPacketConnection(ctx context.Context, conn N.Packe
 	if !entersBeforeRouting(metadata) {
 		return ctx, conn, true
 	}
-	session, readCounter, writeCounter := t.newSession(metadata, nil, nil, N.NetworkUDP)
-	readCounter, writeCounter = withoutUserCounter(ctx, metadata.User, readCounter, writeCounter)
+	outerInbound, skipUser := enteredOuter(ctx, metadata.User)
+	session, readCounter, writeCounter := t.newSession(metadata, nil, nil, N.NetworkUDP, skipUser)
 	tracked := &sessionPacketConn{
-		PacketConn: bufio.NewInt64CounterPacketConn(conn, readCounter, nil, writeCounter, nil),
-		tracker:    t,
-		session:    session,
+		PacketConn:     bufio.NewInt64CounterPacketConn(conn, readCounter, nil, writeCounter, nil),
+		tracker:        t,
+		session:        session,
+		billingInbound: outerInbound,
 	}
 	tracked.unrouted.Store(true)
 	if !t.enter(session, tracked) {

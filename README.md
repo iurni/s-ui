@@ -5,7 +5,7 @@
 [![Downloads](https://img.shields.io/github/downloads/iurni/s-ui/total.svg)](https://img.shields.io/github/downloads/iurni/s-ui/total.svg)
 [![License](https://img.shields.io/badge/license-GPL%20V3-blue.svg?longCache=true)](https://www.gnu.org/licenses/gpl-3.0.en.html)
 
-> **Custom Fork Note:** Built with [`iurni/sing-box`](https://github.com/iurni/sing-box) (`v1.14.11-baidu.52235412075`), adding panel and subscription support for **`baidu`** (outbound), **`mieru`** (inbound/outbound), and **`tsubasa`** (inbound/outbound).
+> **Custom Fork Note:** Built with [`iurni/sing-box`](https://github.com/iurni/sing-box) (`v1.14.11-baidu.52235412075`), adding panel/subscription support for **`baidu`** (outbound), **`mieru`** (inbound/outbound), **`tsubasa`** (inbound/outbound), plus one-way/two-way traffic billing, per-node traffic multipliers, VPS NIC reconciliation, and 10s quota cutoff.
 
 > **Disclaimer:** This project is only for personal learning and communication, please do not use it for illegal purposes, please do not use it in a production environment
 
@@ -99,10 +99,10 @@ Manage the service with OpenRC: `rc-service s-ui start|stop|restart` and `rc-upd
 
 ## Install legacy Version
 
-**Step 1:** To install your desired version, add the version to the end of the installation command. e.g., ver `v1.7.2`:
+**Step 1:** To install your desired version, add the version to the end of the installation command. e.g., ver `v1.7.3`:
 
 ```sh
-VERSION=v1.7.2 && bash <(curl -Ls https://raw.githubusercontent.com/iurni/s-ui/$VERSION/install.sh) $VERSION
+VERSION=v1.7.3 && bash <(curl -Ls https://raw.githubusercontent.com/iurni/s-ui/$VERSION/install.sh) $VERSION
 ```
 
 ## Manual installation
