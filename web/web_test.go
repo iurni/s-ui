@@ -241,3 +241,84 @@ func TestWebGetDbAndWoff2SkipGzipAndBuffer(t *testing.T) {
 		t.Fatalf("/app/apiv2/getdb body does not start with SQLite header (len=%d)", rec.Body.Len())
 	}
 }
+
+func TestAssetsServeUnderscorePrefixedChunkAndEmbedDirectiveUsesAll(t *testing.T) {
+	// Guard against regressing back to `//go:embed *`, which silently drops
+	// '_' and '.' prefixed files inside web/html/assets (e.g. Vite virtual
+	// helper chunks) and leaves authenticated routes on a blank screen.
+	src, err := os.ReadFile("web.go")
+	if err != nil {
+		t.Fatalf("read web.go: %v", err)
+	}
+	if !strings.Contains(string(src), "//go:embed all:*") {
+		t.Fatal("web.go must use //go:embed all:* so underscore/dot-prefixed frontend assets are never omitted")
+	}
+
+	prevFS := contentFS
+	contentFS = fstest.MapFS{
+		"html/index.html": {Data: []byte("<!doctype html><html><body>{{.BASE_URL}}</body></html>")},
+		"html/assets/_plugin-vue_export-helper-abc12.js": {Data: []byte("export default (s,p)=>{return s};")},
+	}
+	t.Cleanup(func() { contentFS = prevFS })
+
+	if err := database.InitDB(filepath.Join(t.TempDir(), "underscore.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if db := database.GetDB(); db != nil {
+			if sqlDB, err := db.DB(); err == nil {
+				_ = sqlDB.Close()
+			}
+		}
+	})
+
+	engine, err := NewServer().initRouter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app/assets/_plugin-vue_export-helper-abc12.js", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET underscore-prefixed chunk status = %d, want 200", rec.Code)
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("GET underscore-prefixed chunk Cache-Control = %q, want immutable", cc)
+	}
+}
+
+func TestEmbeddedFrontendMatchesBuiltHTMLOnDisk(t *testing.T) {
+	if _, err := os.Stat("html/index.html"); err != nil {
+		t.Skip("web/html/index.html not present on disk: frontend not copied into web/html")
+	}
+
+	var checked int
+	err := filepath.WalkDir("html", func(diskPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		embedPath := filepath.ToSlash(diskPath)
+		info, err := fs.Stat(content, embedPath)
+		if err != nil {
+			t.Errorf("built frontend file %q is missing from embedded FS: %v", embedPath, err)
+			return nil
+		}
+		diskInfo, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Size() != diskInfo.Size() {
+			t.Errorf("embedded file %q size = %d, disk size = %d", embedPath, info.Size(), diskInfo.Size())
+		}
+		checked++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk html/: %v", err)
+	}
+	if checked == 0 {
+		t.Fatal("expected at least one built frontend file under web/html")
+	}
+}

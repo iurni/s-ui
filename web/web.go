@@ -27,7 +27,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-//go:embed *
+// all: ensures files beginning with '_' or '.' inside web/html (such as
+// Vite/Rolldown helper chunks) are never silently omitted from embed.FS.
+//
+//go:embed all:*
 var content embed.FS
 
 // contentFS defaults to the embedded frontend and may be overridden in tests.
