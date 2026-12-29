@@ -37,6 +37,10 @@ var (
 	// Ids of the inbounds whose users have changed after the core that runs,
 	// or the core that is coming up, loaded them from the database.
 	missedUsers = map[uint]struct{}{}
+
+	pendingSyncMu       sync.Mutex
+	pendingSyncDB       *gorm.DB
+	pendingSyncInbounds = map[uint]struct{}{}
 )
 
 func noteMissedUsers(ids []uint) {
@@ -91,6 +95,20 @@ func (s *InboundService) GetAll() (*[]map[string]interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
+	usersByInbound := make(map[uint][]string)
+	if len(inbounds) > 0 {
+		var userRows []struct {
+			InboundId uint
+			Name      string
+		}
+		err = db.Raw("SELECT je.value AS inbound_id, clients.name FROM clients, json_each(CAST(clients.inbounds AS TEXT)) AS je").Scan(&userRows).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range userRows {
+			usersByInbound[row.InboundId] = append(usersByInbound[row.InboundId], row.Name)
+		}
+	}
 	var data []map[string]interface{}
 	for _, inbound := range inbounds {
 		var shadowtls_version uint
@@ -126,10 +144,9 @@ func (s *InboundService) GetAll() (*[]map[string]interface{}, error) {
 		if s.hasUser(inbound.Type) &&
 			!(inbound.Type == "shadowtls" && shadowtls_version < 3) &&
 			!(inbound.Type == "shadowsocks" && ss_managed) {
-			users := []string{}
-			err = db.Raw("SELECT clients.name FROM clients, json_each(CAST(clients.inbounds AS TEXT)) as je WHERE je.value = ?", inbound.Id).Scan(&users).Error
-			if err != nil {
-				return nil, err
+			users := usersByInbound[inbound.Id]
+			if users == nil {
+				users = []string{}
 			}
 			inbData["users"] = users
 		}
@@ -158,6 +175,9 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		err = inbound.UnmarshalJSON(data)
 		if err != nil {
 			return err
+		}
+		if act == "new" {
+			inbound.Id = 0
 		}
 		if inbound.TlsId > 0 {
 			// First and not Find: for a deleted pair Find returns no error and an
@@ -650,12 +670,54 @@ func (s *InboundService) lostLastClient(tx *gorm.DB, inbound *model.Inbound) (bo
 // its clients by then, so an http, socks or mixed one reappeared as an open
 // proxy. Stale sessions are closed only once the lock is free again: one whose
 // peer has stopped reading takes seconds to close, and saves would queue up.
+// SyncInboundsUsersWithRetry merges inboundIds with any previously failed sync
+// targets, attempts SyncInboundsUsers, and retains the targets on error so the
+// next tick retries them instead of permanently desyncing the running core.
+func (s *InboundService) SyncInboundsUsersWithRetry(inboundIds []uint) error {
+	db := database.GetDB()
+	pendingSyncMu.Lock()
+	if pendingSyncDB != db {
+		clear(pendingSyncInbounds)
+		pendingSyncDB = db
+	}
+	for _, id := range inboundIds {
+		pendingSyncInbounds[id] = struct{}{}
+	}
+	if len(pendingSyncInbounds) == 0 {
+		pendingSyncMu.Unlock()
+		return nil
+	}
+	merged := make([]uint, 0, len(pendingSyncInbounds))
+	for id := range pendingSyncInbounds {
+		merged = append(merged, id)
+	}
+	clear(pendingSyncInbounds)
+	pendingSyncMu.Unlock()
+
+	err := s.SyncInboundsUsers(merged)
+	if err != nil {
+		pendingSyncMu.Lock()
+		if pendingSyncDB == db {
+			for _, id := range merged {
+				pendingSyncInbounds[id] = struct{}{}
+			}
+		}
+		pendingSyncMu.Unlock()
+		return err
+	}
+	return nil
+}
+
 func (s *InboundService) SyncInboundsUsers(ids []uint) error {
 	var closers []func()
+	var disabled bool
 	err := database.GetDB().Transaction(func(tx *gorm.DB) (err error) {
-		closers, err = s.updateInboundsUsers(tx, ids)
+		closers, disabled, err = s.updateInboundsUsers(tx, ids)
 		return err
 	})
+	if err == nil && disabled {
+		MarkUpdated()
+	}
 	for _, closeSessions := range closers {
 		closeSessions()
 	}
@@ -665,7 +727,7 @@ func (s *InboundService) SyncInboundsUsers(ids []uint) error {
 // UpdateInboundsUsers brings the core's user lists of the inbounds in line with
 // the database. tx must be a transaction; without one, use SyncInboundsUsers.
 func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
-	closers, err := s.updateInboundsUsers(tx, ids)
+	closers, _, err := s.updateInboundsUsers(tx, ids)
 	for _, closeSessions := range closers {
 		closeSessions()
 	}
@@ -674,31 +736,33 @@ func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
 
 // updateInboundsUsers leaves the sessions it made stale open and hands back
 // their closers, even with an error, to be run after the core is updated.
-func (s *InboundService) updateInboundsUsers(tx *gorm.DB, ids []uint) ([]func(), error) {
+func (s *InboundService) updateInboundsUsers(tx *gorm.DB, ids []uint) ([]func(), bool, error) {
 	var inbounds []*model.Inbound
 	// A disabled inbound is not in the core, and re-adding it here would turn it back on
 	err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ? AND enable = ?", ids, true).Find(&inbounds).Error
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Deleting or unassigning the last client of an inbound must not turn it
 	// into an open one. Once the client is gone the inbound looks just like one
 	// the operator created without clients, so it is disabled: that is visible
 	// in the panel, and enabling it again is a deliberate step. The database
 	// comes first, so that a core which is down does not start with it later.
+	disabledAny := false
 	for _, inbound := range inbounds {
 		lost, err := s.lostLastClient(tx, inbound)
 		if err != nil {
-			return nil, err
+			return nil, disabledAny, err
 		}
 		if !lost {
 			continue
 		}
 		err = tx.Model(model.Inbound{}).Where("id = ?", inbound.Id).Update("enable", false).Error
 		if err != nil {
-			return nil, err
+			return nil, disabledAny, err
 		}
 		inbound.Enable = false
+		disabledAny = true
 		logger.Warning("inbound ", inbound.Tag, " has been disabled: no client is assigned to it any more, and with an empty user list it would accept connections it used to refuse")
 	}
 	// Must stay ahead of the instance lookup. A core in the middle of a start
@@ -709,9 +773,12 @@ func (s *InboundService) updateInboundsUsers(tx *gorm.DB, ids []uint) ([]func(),
 	// Held for the whole loop below, which interleaves DB queries with core
 	// calls. Re-reading the instance after each query would let a restart
 	// swap the box mid-loop; a nil here means the core is down or starting.
+	if corePtr == nil {
+		return nil, disabledAny, nil
+	}
 	box := corePtr.GetInstance()
 	if box == nil {
-		return nil, nil
+		return nil, disabledAny, nil
 	}
 	// Every inbound is tried even when one fails. The deplete and reset jobs
 	// have already committed the client change and never come back to it, so
@@ -720,7 +787,7 @@ func (s *InboundService) updateInboundsUsers(tx *gorm.DB, ids []uint) ([]func(),
 	var closers []func()
 	for _, inbound := range inbounds {
 		if !inbound.Enable {
-			err = corePtr.RemoveInbound(inbound.Tag)
+			err = box.RemoveInbound(inbound.Tag)
 			if err != nil && err != os.ErrInvalid {
 				errs = append(errs, common.NewErrorf("inbound %s: %v", inbound.Tag, err))
 				continue
@@ -738,7 +805,7 @@ func (s *InboundService) updateInboundsUsers(tx *gorm.DB, ids []uint) ([]func(),
 			errs = append(errs, common.NewErrorf("inbound %s: %v", inbound.Tag, err))
 		}
 	}
-	return closers, errors.Join(errs...)
+	return closers, disabledAny, errors.Join(errs...)
 }
 
 func (s *InboundService) updateInboundUsers(tx *gorm.DB, box *core.Box, inbound *model.Inbound) (func(), error) {
@@ -749,7 +816,7 @@ func (s *InboundService) updateInboundUsers(tx *gorm.DB, box *core.Box, inbound 
 	inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
 	if err == errNoCredentials {
 		logger.Warning("inbound ", inbound.Tag, " is taken down: ", err)
-		err = corePtr.RemoveInbound(inbound.Tag)
+		err = box.RemoveInbound(inbound.Tag)
 		if err != nil && err != os.ErrInvalid {
 			return nil, err
 		}
@@ -760,7 +827,7 @@ func (s *InboundService) updateInboundUsers(tx *gorm.DB, box *core.Box, inbound 
 		return nil, err
 	}
 
-	handled, err := corePtr.UpdateInboundUsers(inboundConfig)
+	handled, err := box.UpdateInboundUsers(inboundConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -773,13 +840,13 @@ func (s *InboundService) updateInboundUsers(tx *gorm.DB, box *core.Box, inbound 
 		tag := inbound.Tag
 		return func() {
 			closed := box.SessionTracker().CloseByInboundUsers(tag, keep)
-			cut := corePtr.CloseInboundUserSessions(tag, keep)
+			cut := box.CloseInboundUserSessions(tag, keep)
 			logger.Debug("updated users of inbound ", tag, " in place, closed ", closed, " stale connections and ", cut, " sessions")
 		}, nil
 	}
 
 	// Fallback: full restart for protocols without in-place user updates
-	err = corePtr.RemoveInbound(inbound.Tag)
+	err = box.RemoveInbound(inbound.Tag)
 	if err != nil && err != os.ErrInvalid {
 		return nil, err
 	}
@@ -788,7 +855,7 @@ func (s *InboundService) updateInboundUsers(tx *gorm.DB, box *core.Box, inbound 
 	if s.missingUsers(inbound.Type, inboundConfig) {
 		return closeSessions, nil
 	}
-	return closeSessions, corePtr.AddInbound(inboundConfig)
+	return closeSessions, box.AddInbound(inboundConfig)
 }
 
 // RestoreInboundsUsers puts the stored users back on the given inbounds. It is
@@ -820,6 +887,9 @@ func (s *InboundService) RestoreInboundsUsers(ids []uint) {
 }
 
 func (s *InboundService) RestartInbounds(tx *gorm.DB, ids []uint) error {
+	if corePtr == nil {
+		return nil
+	}
 	box := corePtr.GetInstance()
 	if box == nil {
 		return nil
@@ -830,7 +900,7 @@ func (s *InboundService) RestartInbounds(tx *gorm.DB, ids []uint) error {
 		return err
 	}
 	for _, inbound := range inbounds {
-		err = corePtr.RemoveInbound(inbound.Tag)
+		err = box.RemoveInbound(inbound.Tag)
 		if err != nil && err != os.ErrInvalid {
 			return err
 		}
@@ -852,7 +922,7 @@ func (s *InboundService) RestartInbounds(tx *gorm.DB, ids []uint) error {
 		if s.missingUsers(inbound.Type, inboundConfig) {
 			continue
 		}
-		err = corePtr.AddInbound(inboundConfig)
+		err = box.AddInbound(inboundConfig)
 		if err != nil {
 			return err
 		}

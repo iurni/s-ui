@@ -5,24 +5,27 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/middleware"
-
-	"net/http/httptest"
+	"github.com/alireza0/s-ui/service"
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 const testSecret = "test-secret-not-used-anywhere-else"
@@ -414,5 +417,163 @@ func TestSameOriginGuardsCheckOutbound(t *testing.T) {
 				t.Errorf("status = %d, want %d", resp.StatusCode, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadIdlePollAvoidsMaintenanceQuery(t *testing.T) {
+	engine := loginEngine(t)
+	db := database.GetDB()
+
+	form := url.Values{"user": {"admin"}, "pass": {"admin"}}
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(form.Encode()))
+	loginReq.Host = "panel.test"
+	loginReq.Header.Set("Origin", "http://panel.test")
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginW := httptest.NewRecorder()
+	engine.ServeHTTP(loginW, loginReq)
+	cookie := findSessionCookie(t, loginW.Result())
+
+	_, cur, err := (&service.ConfigService{}).CheckChanges("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadPath := "/api/load?lu=" + strconv.FormatInt(cur, 10)
+
+	// First idle poll populates the maintenance cache.
+	poll := func() map[string]interface{} {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, loadPath, nil)
+		req.Host = "panel.test"
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /api/load status = %d", w.Code)
+		}
+		var body struct {
+			Success bool                   `json:"success"`
+			Obj     map[string]interface{} `json:"obj"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || !body.Success {
+			t.Fatalf("GET /api/load decode failed: %s (%v)", w.Body.String(), err)
+		}
+		return body.Obj
+	}
+
+	first := poll()
+	if first["maintenance"] != false {
+		t.Fatalf("initial maintenance = %v, want false", first["maintenance"])
+	}
+
+	// Count settings SELECT queries on steady-state idle poll -> must be 0!
+	var settingsQueries atomic.Int64
+	countSettings := func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "settings" {
+			settingsQueries.Add(1)
+		}
+	}
+	if err := db.Callback().Query().After("gorm:query").Register("test:count_settings_load", countSettings); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Callback().Row().After("gorm:row").Register("test:count_settings_load_row", countSettings); err != nil {
+		t.Fatal(err)
+	}
+
+	settingsQueries.Store(0)
+	_ = poll()
+	if got := settingsQueries.Load(); got != 0 {
+		t.Fatalf("steady-state idle GET /api/load ran %d settings queries, want 0", got)
+	}
+
+	// SetMaintenance(true) must reflect immediately on the very next poll (zero staleness).
+	if err := (&service.SettingService{}).SetMaintenance(true); err != nil {
+		t.Fatal(err)
+	}
+	settingsQueries.Store(0)
+	after := poll()
+	if after["maintenance"] != true {
+		t.Fatalf("after SetMaintenance(true), maintenance = %v, want true", after["maintenance"])
+	}
+	if got := settingsQueries.Load(); got != 0 {
+		t.Fatalf("GET /api/load after SetMaintenance ran %d settings queries, want 0", got)
+	}
+}
+
+func TestSameOriginGuardsLogout(t *testing.T) {
+	srv := httptest.NewServer(loginEngine(t))
+	defer srv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := srv.Client()
+	client.Jar = jar
+
+	form := url.Values{"user": {"admin"}, "pass": {"admin"}}
+	login, err := http.NewRequest(http.MethodPost, srv.URL+"/api/login", strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	login.Header.Set("Origin", srv.URL)
+	resp, err := client.Do(login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	// Cross-origin / missing-referer GET /api/logout must be rejected with 403 and keep session alive.
+	for name, referer := range map[string]string{
+		"no referer":        "",
+		"sibling subdomain": "http://blog.example.test/",
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/logout", nil)
+			if referer != "" {
+				req.Header.Set("Referer", referer)
+			}
+			r, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Body.Close()
+			if r.StatusCode != http.StatusForbidden {
+				t.Fatalf("GET /api/logout (%s) status = %d, want 403", name, r.StatusCode)
+			}
+		})
+	}
+
+	// Session must still be valid after rejected cross-origin logout attempts.
+	checkReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/users", nil)
+	checkReq.Header.Set("X-Requested-With", "XMLHttpRequest")
+	checkResp, err := client.Do(checkReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkResp.Body.Close()
+	if checkResp.StatusCode != http.StatusOK {
+		t.Fatalf("session unexpectedly invalidated, status = %d", checkResp.StatusCode)
+	}
+
+	// Same-page XHR logout succeeds with 200 and revokes session.
+	okReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/logout", nil)
+	okReq.Header.Set("X-Requested-With", "XMLHttpRequest")
+	okResp, err := client.Do(okReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("XHR GET /api/logout status = %d, want 200", okResp.StatusCode)
+	}
+
+	afterReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/users", nil)
+	afterReq.Header.Set("X-Requested-With", "XMLHttpRequest")
+	afterResp, err := client.Do(afterReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterResp.Body.Close()
+	if afterResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("after logout GET /api/users status = %d, want 401", afterResp.StatusCode)
 	}
 }

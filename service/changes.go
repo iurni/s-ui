@@ -3,6 +3,7 @@ package service
 import (
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/database"
@@ -40,10 +41,23 @@ var updates struct {
 	last, previous int64
 }
 
+var updateGen atomic.Uint64
+
+func init() {
+	updateGen.Store(1)
+}
+
+// UpdateGeneration returns a monotonically increasing generation number that
+// advances on every MarkUpdated call, enabling lock-free zero-staleness caches.
+func UpdateGeneration() uint64 {
+	return updateGen.Load()
+}
+
 // MarkUpdated makes every open page load its data again. It is called once the
 // change is stored: a page that loads in between would take the old data for
 // the new.
 func MarkUpdated() {
+	updateGen.Add(1)
 	at := time.Now().UnixMilli()
 	updates.Lock()
 	defer updates.Unlock()

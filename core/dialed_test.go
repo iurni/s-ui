@@ -98,9 +98,12 @@ func TestDialedRemembersAClosedConnection(t *testing.T) {
 
 	want := connEnds{local: parseEnd(peer), remote: parseEnd(local)}
 	open := func() bool {
-		dialed.access.Lock()
-		defer dialed.access.Unlock()
-		for conn := range dialed.open {
+		dialed.access.RLock()
+		defer dialed.access.RUnlock()
+		if _, ok := dialed.openByEnds[want]; ok {
+			return true
+		}
+		for conn := range dialed.pending {
 			if conn.ends() == want {
 				return true
 			}
@@ -143,4 +146,63 @@ func TestDialedRejectsWhatIsNotAnAddress(t *testing.T) {
 			t.Errorf("Dialed is true for %q", address)
 		}
 	}
+}
+
+func TestDialedUnrelatedTFOConnDoesNotStallLookup(t *testing.T) {
+	// A TFO connection dialing an unrelated remote (port 443 on an external IP)
+	// with an unknown local port (0) must NOT stall a panel lookup on loopback.
+	pendingTFO := &dialedConn{
+		Conn: &benchFakeConn{
+			local:  &net.TCPAddr{IP: net.IPv4zero, Port: 0},
+			remote: &net.TCPAddr{IP: net.ParseIP("93.184.216.34"), Port: 443},
+		},
+	}
+	dialed.access.Lock()
+	dialed.pending[pendingTFO] = struct{}{}
+	dialed.access.Unlock()
+	t.Cleanup(func() {
+		_ = pendingTFO.Close()
+	})
+
+	start := time.Now()
+	if Dialed("127.0.0.1:54321", "127.0.0.1:2095") {
+		t.Fatal("unrelated reverse-proxy peer was misidentified as dialed")
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("Dialed stalled for %v due to unrelated pending TFO connection", elapsed)
+	}
+}
+
+func BenchmarkDialedLookupMiss1000OpenConns(b *testing.B) {
+	conns := make([]*dialedConn, 0, 1000)
+	for i := 0; i < 1000; i++ {
+		c := &dialedConn{
+			Conn: &benchFakeConn{
+				local:  &net.TCPAddr{IP: net.IPv4(10, 1, byte(i>>8), byte(i)), Port: 30000 + i},
+				remote: &net.TCPAddr{IP: net.IPv4(93, 184, 216, 34), Port: 443},
+			},
+		}
+		ends := c.ends()
+		c.cachedEnds = ends
+		c.indexed = true
+		dialed.access.Lock()
+		dialed.openByEnds[ends] = c
+		dialed.access.Unlock()
+		conns = append(conns, c)
+	}
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if Dialed("127.0.0.1:54321", "127.0.0.1:2095") {
+				b.Error("expected Dialed == false")
+			}
+		}
+	})
 }

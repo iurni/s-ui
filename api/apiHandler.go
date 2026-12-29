@@ -36,7 +36,6 @@ func (a *APIHandler) initRouter(g *gin.RouterGroup) {
 }
 
 func (a *APIHandler) postHandler(c *gin.Context) {
-	loginUser := GetLoginUser(c)
 	action := c.Param("postAction")
 
 	switch action {
@@ -45,7 +44,7 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 	case "changePass":
 		a.ApiService.ChangePass(c)
 	case "save":
-		a.ApiService.Save(c, loginUser)
+		a.ApiService.Save(c, GetLoginUser(c))
 	case "restartApp":
 		a.ApiService.RestartApp(c)
 	case "restartSb":
@@ -89,6 +88,12 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 
 	switch action {
 	case "logout":
+		// SameOrigin passes GET requests, yet logout mutates session state.
+		// Require FromOwnPage so sibling subdomains/ports cannot force-logout.
+		if !middleware.FromOwnPage(c) {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
 		a.ApiService.Logout(c)
 	case "load":
 		a.ApiService.LoadData(c)

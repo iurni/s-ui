@@ -1,7 +1,9 @@
 package database
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -240,4 +242,185 @@ func backupTempFiles(t *testing.T, dir string) []string {
 		}
 	}
 	return found
+}
+
+func TestBackupLargeStatsAndZeroTrafficRate(t *testing.T) {
+	if err := InitDB(filepath.Join(t.TempDir(), "test.db")); err != nil {
+		t.Fatal(err)
+	}
+	// Seed 6,000 stats rows (exceeds SQLite 32,766 bind-variable cap if unbatched)
+	// plus inbound/outbound with zero traffic_rate and enable=false.
+	stats := make([]model.Stats, 0, 6000)
+	for i := 0; i < 6000; i++ {
+		stats = append(stats, model.Stats{
+			DateTime:  int64(1000000 + i*60),
+			Resource:  "user",
+			Tag:       fmt.Sprintf("u-%d", i%50),
+			Direction: i%2 == 0,
+			Traffic:   int64(i + 1),
+		})
+	}
+	if err := db.CreateInBatches(&stats, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+	inb := model.Inbound{Type: "mixed", Tag: "in-zero-off", Enable: true, TrafficRate: 1}
+	if err := db.Create(&inb).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Inbound{}).Where("id = ?", inb.Id).Updates(map[string]any{"enable": false, "traffic_rate": 0}).Error; err != nil {
+		t.Fatal(err)
+	}
+	out := model.Outbound{Type: "direct", Tag: "out-zero", TrafficRate: 1}
+	if err := db.Create(&out).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Outbound{}).Where("id = ?", out.Id).Update("traffic_rate", 0).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	contents, err := GetDb("")
+	if err != nil {
+		t.Fatalf("GetDb with 6000 stats rows: %v", err)
+	}
+	var streamed bytes.Buffer
+	if err := WriteDb(&streamed, ""); err != nil {
+		t.Fatalf("WriteDb with 6000 stats rows: %v", err)
+	}
+	if streamed.Len() == 0 {
+		t.Fatal("WriteDb produced empty output")
+	}
+
+	for name, raw := range map[string][]byte{"GetDb": contents, "WriteDb": streamed.Bytes()} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), name+".db")
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := validateImport(path); err != nil {
+				t.Fatalf("validateImport(%s): %v", name, err)
+			}
+			restored := openBackup(t, raw)
+			var count int64
+			if err := restored.Model(&model.Stats{}).Count(&count).Error; err != nil {
+				t.Fatal(err)
+			}
+			if count != 6000 {
+				t.Fatalf("stats count = %d, want 6000", count)
+			}
+			var gotIn model.Inbound
+			if err := restored.Where("tag = ?", "in-zero-off").First(&gotIn).Error; err != nil {
+				t.Fatal(err)
+			}
+			if gotIn.Enable || gotIn.TrafficRate != 0 {
+				t.Fatalf("inbound zero values lost: enable=%v traffic_rate=%v", gotIn.Enable, gotIn.TrafficRate)
+			}
+			var gotOut model.Outbound
+			if err := restored.Where("tag = ?", "out-zero").First(&gotOut).Error; err != nil {
+				t.Fatal(err)
+			}
+			if gotOut.TrafficRate != 0 {
+				t.Fatalf("outbound zero traffic_rate lost: got %v", gotOut.TrafficRate)
+			}
+		})
+	}
+}
+
+func TestInitDBPragmasAndDedupSkip(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "pragmas.db")
+	if err := InitDB(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	var syncMode, cacheSize int
+	if err := db.Raw("PRAGMA synchronous").Scan(&syncMode).Error; err != nil {
+		t.Fatal(err)
+	}
+	if syncMode != 1 {
+		t.Fatalf("PRAGMA synchronous = %d, want 1 (NORMAL)", syncMode)
+	}
+	if err := db.Raw("PRAGMA cache_size").Scan(&cacheSize).Error; err != nil {
+		t.Fatal(err)
+	}
+	if cacheSize != -4000 {
+		t.Fatalf("PRAGMA cache_size = %d, want -4000", cacheSize)
+	}
+
+	// Verify duplicate settings.key is still allowed (index must be non-unique).
+	if err := db.Create(&model.Setting{Key: "config", Value: `{"a":1}`}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.Setting{Key: "config", Value: `{"a":2}`}).Error; err != nil {
+		t.Fatalf("settings.key must allow duplicates (non-unique index): %v", err)
+	}
+
+	// Verify expected indexes exist on hot tables.
+	hasIndex := func(table string, wantSubstr string) bool {
+		var list []struct {
+			Name string `gorm:"column:name"`
+		}
+		if err := db.Raw("PRAGMA index_list('" + table + "')").Scan(&list).Error; err != nil {
+			t.Fatal(err)
+		}
+		for _, idx := range list {
+			if strings.Contains(idx.Name, wantSubstr) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, check := range [][2]string{
+		{"settings", "key"},
+		{"users", "username"},
+		{"sessions", "username"},
+		{"sessions", "expiry"},
+		{"changes", "date_time"},
+		{"changes", "actor"},
+		{"changes", "key"},
+		{"tokens", "user_id"},
+		{"clients", "idx_clients_delay_start"},
+		{"clients", "idx_clients_auto_reset"},
+	} {
+		if !hasIndex(check[0], check[1]) {
+			t.Errorf("table %s missing expected index matching %q", check[0], check[1])
+		}
+	}
+
+	// Validate schema passes validateImport (no semicolons in sqlite_master).
+	if err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := validateImport(dbPath); err != nil {
+		t.Fatalf("validateImport failed with new indexes: %v", err)
+	}
+
+	// dedupStats skips immediately when idx_stats_bucket exists, and still deduplicates a legacy DB without it.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.db")
+	rawLegacy, err := gorm.Open(sqlite.Open(legacyPath), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawLegacy.Exec(`CREATE TABLE stats (id INTEGER PRIMARY KEY AUTOINCREMENT, date_time INTEGER, resource TEXT, tag TEXT, direction NUMERIC, traffic INTEGER)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := rawLegacy.Exec(`INSERT INTO stats (date_time, resource, tag, direction, traffic) VALUES (100, 'user', 'a', 1, 10), (100, 'user', 'a', 1, 25)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if sqlDB, e := rawLegacy.DB(); e == nil {
+		_ = sqlDB.Close()
+	}
+	if err := InitDB(legacyPath); err != nil {
+		t.Fatalf("InitDB on legacy duplicate stats: %v", err)
+	}
+	var merged model.Stats
+	if err := db.Where("tag = ?", "a").First(&merged).Error; err != nil {
+		t.Fatal(err)
+	}
+	if merged.Traffic != 35 {
+		t.Fatalf("legacy duplicate traffic = %d, want 35", merged.Traffic)
+	}
 }

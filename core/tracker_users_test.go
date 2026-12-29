@@ -69,8 +69,8 @@ func TestCoreRecordsInboundUsers(t *testing.T) {
 	}
 	tracker := c.GetInstance().SessionTracker()
 	users := func() map[string]struct{} {
-		tracker.access.Lock()
-		defer tracker.access.Unlock()
+		tracker.sessionsMu.Lock()
+		defer tracker.sessionsMu.Unlock()
 		return tracker.inboundUsers["in"]
 	}
 	if len(users()) != 2 {

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,9 @@ import (
 //go:embed *
 var content embed.FS
 
+// contentFS defaults to the embedded frontend and may be overridden in tests.
+var contentFS fs.FS = content
+
 type Server struct {
 	httpServer     *http.Server
 	listener       net.Listener
@@ -46,15 +50,17 @@ func NewServer() *Server {
 }
 
 func (s *Server) initRouter() (http.Handler, error) {
+	var engine *gin.Engine
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
+		engine = gin.Default()
 	} else {
 		gin.DefaultWriter = io.Discard
 		gin.DefaultErrorWriter = io.Discard
 		gin.SetMode(gin.ReleaseMode)
+		engine = gin.New()
+		engine.Use(gin.Recovery())
 	}
-
-	engine := gin.Default()
 
 	// gin trusts every proxy by default, so any client could set
 	// X-Forwarded-For and forge the address written to the login log and the
@@ -71,7 +77,7 @@ func (s *Server) initRouter() (http.Handler, error) {
 
 	// Load the HTML template
 	t := template.New("").Funcs(engine.FuncMap)
-	template, err := t.ParseFS(content, "html/index.html")
+	template, err := t.ParseFS(contentFS, "html/index.html")
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +98,32 @@ func (s *Server) initRouter() (http.Handler, error) {
 		return nil, err
 	}
 
-	engine.Use(middleware.BufferResponse, gzip.Gzip(gzip.DefaultCompression))
+	excludedGzipExts := []string{".png", ".gif", ".jpeg", ".jpg", ".woff", ".woff2", ".ico"}
+	excludedGzipPaths := []string{base_url + "api/getdb", base_url + "apiv2/getdb"}
+	skipGzipAndBuffer := func(c *gin.Context) bool {
+		p := c.Request.URL.Path
+		for _, ep := range excludedGzipPaths {
+			if p == ep {
+				return true
+			}
+		}
+		ext := strings.ToLower(path.Ext(p))
+		for _, e := range excludedGzipExts {
+			if ext == e {
+				return true
+			}
+		}
+		return false
+	}
+	engine.Use(
+		middleware.BufferResponseWithSkip(skipGzipAndBuffer),
+		gzip.Gzip(
+			gzip.DefaultCompression,
+			gzip.WithExcludedExtensions(excludedGzipExts),
+			gzip.WithExcludedPaths(excludedGzipPaths),
+			gzip.WithMinLength(1024),
+		),
+	)
 	assetsBasePath := base_url + "assets/"
 
 	sessionMaxAge, err := s.settingService.GetSessionMaxAge()
@@ -125,19 +156,30 @@ func (s *Server) initRouter() (http.Handler, error) {
 	})
 
 	engine.Use(func(c *gin.Context) {
-		uri := c.Request.RequestURI
-		if strings.HasPrefix(uri, assetsBasePath) {
-			c.Header("Cache-Control", "max-age=31536000")
+		p := c.Request.URL.Path
+		if strings.HasPrefix(p, assetsBasePath) {
+			if strings.HasSuffix(p, "/") {
+				c.Header("Cache-Control", "no-store")
+				c.AbortWithStatus(http.StatusNotFound)
+				return
+			}
+			switch strings.ToLower(path.Ext(p)) {
+			case ".js", ".css":
+				c.Header("Cache-Control", "public, max-age=31536000, immutable")
+			default:
+				c.Header("Cache-Control", "public, max-age=86400")
+			}
 		}
+		c.Next()
 	})
 
-	// Serve the assets folder
-	assetsFS, err := fs.Sub(content, "html/assets")
+	// Serve the assets folder (files only, never directory listings).
+	assetsFS, err := fs.Sub(contentFS, "html/assets")
 	if err != nil {
 		panic(err)
 	}
 
-	engine.StaticFS(assetsBasePath, http.FS(assetsFS))
+	engine.StaticFS(assetsBasePath, &gin.OnlyFilesFS{FileSystem: http.FS(assetsFS)})
 
 	group_apiv2 := engine.Group(base_url + "apiv2")
 	apiv2 := api.NewAPIv2Handler(group_apiv2)
@@ -152,12 +194,14 @@ func (s *Server) initRouter() (http.Handler, error) {
 	// Handle all other routes by serving index.html
 	engine.NoRoute(func(c *gin.Context) {
 		// A request for a file that assets/ does not have lands here too,
-		// and by then its path has already earned it the one-year lifetime.
-		// Nothing answered below is that asset; it all depends on the
-		// session and on the running version. A shared cache that stored
-		// the login redirect under the name of the next release's script
-		// would hand it out instead of the script once the panel is updated.
+		// and by then its path has already earned it a cache lifetime.
+		// Nothing answered below is that asset; missing assets return 404
+		// with no-store so stale Vite code-split chunks never receive HTML.
 		c.Header("Cache-Control", "no-store")
+		if strings.HasPrefix(c.Request.URL.Path, assetsBasePath) {
+			c.Status(http.StatusNotFound)
+			return
+		}
 		if c.Request.URL.Path == strings.TrimSuffix(base_url, "/") {
 			c.Redirect(http.StatusTemporaryRedirect, base_url)
 			return
@@ -261,6 +305,7 @@ func (s *Server) Start() (err error) {
 		ReadTimeout:       5 * time.Minute,
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    128 << 10,
 	}
 
 	go func() {

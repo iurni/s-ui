@@ -205,7 +205,7 @@ func (l *listener) Close() error {
 // listener it opens. Every connection gets a key that no other one of the
 // inbound ever has.
 type Sessions struct {
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	last  uint64
 	conns map[string]*quic.Conn
 }
@@ -250,8 +250,8 @@ func (s *Sessions) remove(key string) {
 // stream cannot be attributed to a session that could be cut later, so the
 // inbound must refuse it.
 func (s *Sessions) Lookup(source M.Socksaddr) (key string, closer io.Closer, found bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for id, conn := range s.conns {
 		if M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap() != source {
 			continue
@@ -278,8 +278,8 @@ type sessionCloser struct {
 var _ usersession.Session = (*sessionCloser)(nil)
 
 func (c *sessionCloser) find() *quic.Conn {
-	c.sessions.mu.Lock()
-	defer c.sessions.mu.Unlock()
+	c.sessions.mu.RLock()
+	defer c.sessions.mu.RUnlock()
 	return c.sessions.conns[c.key]
 }
 

@@ -48,11 +48,15 @@ func nestsWithin(v interface{}, depth int) bool {
 
 func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientInfo string) []string {
 	links := []Link{}
-	var result []string
 	err := json.Unmarshal(*linkJson, &links)
 	if err != nil {
 		return nil
 	}
+	return s.getLinks(links, types, clientInfo)
+}
+
+func (s *LinkService) getLinks(links []Link, types string, clientInfo string) []string {
+	result := make([]string, 0, len(links))
 	for _, link := range links {
 		switch link.Type {
 		case "external":

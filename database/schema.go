@@ -55,13 +55,6 @@ func schemaModels() []any {
 }
 
 func copyRows[T any](src, dst *gorm.DB) error {
-	var rows []T
-	if err := src.Model(new(T)).Scan(&rows).Error; err != nil {
-		return err
-	}
-	if len(rows) == 0 {
-		return nil
-	}
 	// The rows go in as column values rather than as structs. Handed a struct,
 	// Create cannot tell a zero value from a field nobody set and writes the
 	// column default instead, so a disabled inbound (enable false, default
@@ -70,13 +63,28 @@ func copyRows[T any](src, dst *gorm.DB) error {
 	if err := stmt.Parse(new(T)); err != nil {
 		return err
 	}
-	values := make([]map[string]any, len(rows))
-	for i := range rows {
-		row := reflect.ValueOf(&rows[i]).Elem()
-		values[i] = make(map[string]any, len(stmt.Schema.DBNames))
-		for _, column := range stmt.Schema.DBNames {
-			values[i][column], _ = stmt.Schema.FieldsByDBName[column].ValueOf(dst.Statement.Context, row)
-		}
+	numCols := len(stmt.Schema.DBNames)
+	if numCols == 0 {
+		return nil
 	}
-	return dst.Table(stmt.Schema.Table).Create(values).Error
+	batchSize := min(500, 30000/numCols)
+	if batchSize < 1 {
+		batchSize = 1
+	}
+
+	var rows []T
+	return src.Model(new(T)).FindInBatches(&rows, batchSize, func(_ *gorm.DB, _ int) error {
+		if len(rows) == 0 {
+			return nil
+		}
+		values := make([]map[string]any, len(rows))
+		for i := range rows {
+			row := reflect.ValueOf(&rows[i]).Elem()
+			values[i] = make(map[string]any, numCols)
+			for _, column := range stmt.Schema.DBNames {
+				values[i][column], _ = stmt.Schema.FieldsByDBName[column].ValueOf(dst.Statement.Context, row)
+			}
+		}
+		return dst.Table(stmt.Schema.Table).CreateInBatches(values, batchSize).Error
+	}).Error
 }

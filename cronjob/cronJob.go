@@ -1,6 +1,7 @@
 package cronjob
 
 import (
+	"context"
 	"time"
 
 	"github.com/alireza0/s-ui/logger"
@@ -62,8 +63,35 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	return nil
 }
 
-func (c *CronJob) Stop() {
-	if c.cron != nil {
-		c.cron.Stop()
+// StopScheduling stops the cron scheduler from firing new ticks and returns a
+// context that completes once all currently running jobs have returned.
+func (c *CronJob) StopScheduling() context.Context {
+	if c == nil || c.cron == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
 	}
+	return c.cron.Stop()
+}
+
+// StopWait stops scheduling and waits up to timeout for running jobs to finish.
+func (c *CronJob) StopWait(timeout time.Duration) bool {
+	ctx := c.StopScheduling()
+	if timeout <= 0 {
+		<-ctx.Done()
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// Stop stops the cron scheduler and waits for running jobs to complete.
+func (c *CronJob) Stop() {
+	<-c.StopScheduling().Done()
 }

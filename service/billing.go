@@ -57,28 +57,49 @@ type billingPolicy struct {
 	outboundRates map[string]float64
 }
 
-func loadBillingPolicy(db *gorm.DB) billingPolicy {
+func loadBillingSettings(db *gorm.DB) (mode string, nicFilter string) {
+	mode = BillingModeOneWay
+	if db == nil {
+		return mode, ""
+	}
+	var rows []model.Setting
+	if err := db.Where("key IN ?", []string{"trafficBillingMode", "trafficNic"}).Find(&rows).Error; err == nil {
+		var seenMode, seenNic bool
+		for _, row := range rows {
+			switch row.Key {
+			case "trafficBillingMode":
+				if !seenMode {
+					mode = normalizeBillingMode(row.Value)
+					seenMode = true
+				}
+			case "trafficNic":
+				if !seenNic {
+					nicFilter = strings.TrimSpace(row.Value)
+					seenNic = true
+				}
+			}
+		}
+	}
+	return mode, nicFilter
+}
+
+func loadBillingPolicyWithMode(db *gorm.DB, mode string, needRates bool) billingPolicy {
+	mode = normalizeBillingMode(mode)
 	policy := billingPolicy{
-		mode:          BillingModeOneWay,
-		factor:        1.0,
+		mode:          mode,
+		factor:        billingModeFactor(mode),
 		inboundRates:  map[string]float64{},
 		outboundRates: map[string]float64{},
 	}
-	if db == nil {
+	if db == nil || !needRates {
 		return policy
-	}
-
-	var modeRow model.Setting
-	if err := db.Where("key = ?", "trafficBillingMode").Limit(1).Find(&modeRow).Error; err == nil && modeRow.Id > 0 {
-		policy.mode = normalizeBillingMode(modeRow.Value)
-		policy.factor = billingModeFactor(policy.mode)
 	}
 
 	var inbounds []struct {
 		Tag         string
 		TrafficRate float64
 	}
-	if err := db.Model(&model.Inbound{}).Select("tag, traffic_rate").Find(&inbounds).Error; err == nil {
+	if err := db.Model(&model.Inbound{}).Select("tag, traffic_rate").Where("traffic_rate != 1").Find(&inbounds).Error; err == nil {
 		for _, inb := range inbounds {
 			policy.inboundRates[inb.Tag] = inb.TrafficRate
 		}
@@ -88,12 +109,17 @@ func loadBillingPolicy(db *gorm.DB) billingPolicy {
 		Tag         string
 		TrafficRate float64
 	}
-	if err := db.Model(&model.Outbound{}).Select("tag, traffic_rate").Find(&outbounds).Error; err == nil {
+	if err := db.Model(&model.Outbound{}).Select("tag, traffic_rate").Where("traffic_rate != 1").Find(&outbounds).Error; err == nil {
 		for _, out := range outbounds {
 			policy.outboundRates[out.Tag] = out.TrafficRate
 		}
 	}
 	return policy
+}
+
+func loadBillingPolicy(db *gorm.DB) billingPolicy {
+	mode, _ := loadBillingSettings(db)
+	return loadBillingPolicyWithMode(db, mode, true)
 }
 
 func (p billingPolicy) inboundRate(tag string) float64 {
@@ -213,8 +239,9 @@ type TrafficCalibrationPersisted struct {
 }
 
 var (
-	calibrationMu    sync.Mutex
-	calibrationState struct {
+	calibrationMu        sync.Mutex
+	calibrationPersistMu sync.Mutex
+	calibrationState     struct {
 		db           *gorm.DB
 		loaded       bool
 		persisted    TrafficCalibrationPersisted
@@ -225,6 +252,7 @@ var (
 		lastIfaces   []string
 		lastPersist  time.Time
 		dirtyPending bool
+		persistGen   uint64
 	}
 
 	// nicCountersReader is injectable for deterministic tests.
@@ -293,14 +321,8 @@ func readExternalNicCounters(filter string) (uint64, uint64, []string, error) {
 }
 
 func loadTrafficNicFilter(db *gorm.DB) string {
-	if db == nil {
-		return ""
-	}
-	var row model.Setting
-	if err := db.Where("key = ?", "trafficNic").Limit(1).Find(&row).Error; err == nil && row.Id > 0 {
-		return strings.TrimSpace(row.Value)
-	}
-	return ""
+	_, nicFilter := loadBillingSettings(db)
+	return nicFilter
 }
 
 func ensureCalibrationLoadedLocked(db *gorm.DB) {
@@ -316,6 +338,7 @@ func ensureCalibrationLoadedLocked(db *gorm.DB) {
 	calibrationState.lastIfaces = nil
 	calibrationState.lastPersist = time.Time{}
 	calibrationState.dirtyPending = false
+	calibrationState.persistGen++
 	calibrationState.persisted = TrafficCalibrationPersisted{Since: time.Now().Unix()}
 
 	if db == nil {
@@ -333,37 +356,48 @@ func ensureCalibrationLoadedLocked(db *gorm.DB) {
 	}
 }
 
-func persistCalibrationLocked(db *gorm.DB) {
+func persistCalibrationSnapshot(db *gorm.DB, snapshot TrafficCalibrationPersisted, gen uint64) error {
 	if db == nil {
-		return
+		return nil
 	}
-	raw, err := json.Marshal(calibrationState.persisted)
+	raw, err := json.Marshal(snapshot)
 	if err != nil {
-		return
+		return err
 	}
 	val := string(raw)
+
+	calibrationPersistMu.Lock()
+	defer calibrationPersistMu.Unlock()
+
+	calibrationMu.Lock()
+	superseded := calibrationState.db != db || calibrationState.persistGen != gen
+	calibrationMu.Unlock()
+	if superseded {
+		return nil
+	}
+
 	res := db.Model(&model.Setting{}).Where("key = ?", trafficCalibrationKey).Update("value", val)
 	if res.Error != nil {
 		logger.Warning("failed to persist traffic calibration:", res.Error)
-		return
+		return res.Error
 	}
 	if res.RowsAffected == 0 {
 		if err := db.Create(&model.Setting{Key: trafficCalibrationKey, Value: val}).Error; err != nil {
 			logger.Warning("failed to create traffic calibration row:", err)
-			return
+			return err
 		}
 	}
-	calibrationState.lastPersist = time.Now()
-	calibrationState.dirtyPending = false
+	return nil
 }
 
 func recordCalibrationSample(db *gorm.DB, rawProxyTotal, billedUserTotal int64) {
-	nicFilter := loadTrafficNicFilter(db)
+	recordCalibrationSampleWithFilter(db, loadTrafficNicFilter(db), rawProxyTotal, billedUserTotal, false)
+}
+
+func recordCalibrationSampleWithFilter(db *gorm.DB, nicFilter string, rawProxyTotal, billedUserTotal int64, forcePersist bool) {
 	curRx, curTx, ifaces, err := nicCountersReader(nicFilter)
 
 	calibrationMu.Lock()
-	defer calibrationMu.Unlock()
-
 	ensureCalibrationLoadedLocked(db)
 
 	var deltaRx, deltaTx int64
@@ -401,8 +435,27 @@ func recordCalibrationSample(db *gorm.DB, rawProxyTotal, billedUserTotal int64) 
 		calibrationState.dirtyPending = true
 	}
 
-	if calibrationState.dirtyPending && (rawProxyTotal > 0 || calibrationState.lastPersist.IsZero() || time.Since(calibrationState.lastPersist) >= calibrationPersistMinWait) {
-		persistCalibrationLocked(db)
+	shouldPersist := calibrationState.dirtyPending && (forcePersist || calibrationState.lastPersist.IsZero() || time.Since(calibrationState.lastPersist) >= calibrationPersistMinWait)
+	var snapshot TrafficCalibrationPersisted
+	var gen uint64
+	if shouldPersist {
+		calibrationState.persistGen++
+		gen = calibrationState.persistGen
+		snapshot = calibrationState.persisted
+		calibrationState.dirtyPending = false
+		calibrationState.lastPersist = time.Now()
+	}
+	calibrationMu.Unlock()
+
+	if shouldPersist {
+		if err := persistCalibrationSnapshot(db, snapshot, gen); err != nil {
+			calibrationMu.Lock()
+			if calibrationState.db == db && calibrationState.persistGen == gen {
+				calibrationState.dirtyPending = true
+				calibrationState.lastPersist = time.Time{}
+			}
+			calibrationMu.Unlock()
+		}
 	}
 }
 
@@ -418,8 +471,8 @@ func roundTo(val float64, places int) float64 {
 // reconciliation metrics for the Dashboard tile.
 func (s *ServerService) GetTrafficCalibration() map[string]interface{} {
 	db := database.GetDB()
-	policy := loadBillingPolicy(db)
-	nicFilter := loadTrafficNicFilter(db)
+	mode, nicFilter := loadBillingSettings(db)
+	factor := billingModeFactor(mode)
 
 	curRx, curTx, ifaces, err := nicCountersReader(nicFilter)
 
@@ -454,7 +507,7 @@ func (s *ServerService) GetTrafficCalibration() map[string]interface{} {
 	calibrationMu.Unlock()
 
 	nicBilled := liveTx
-	if policy.mode == BillingModeTwoWay {
+	if mode == BillingModeTwoWay {
 		nicBilled = liveRx + liveTx
 	}
 
@@ -469,7 +522,7 @@ func (s *ServerService) GetTrafficCalibration() map[string]interface{} {
 	if rawProxy > 0 && nicBilled > 0 {
 		rawEff := float64(nicBilled) / float64(rawProxy)
 		effectiveRate = roundTo(rawEff, 2)
-		recommendedRate = roundTo(rawEff/policy.factor, 2)
+		recommendedRate = roundTo(rawEff/factor, 2)
 	}
 
 	if ifaces == nil {
@@ -477,8 +530,8 @@ func (s *ServerService) GetTrafficCalibration() map[string]interface{} {
 	}
 
 	return map[string]interface{}{
-		"billingMode":     policy.mode,
-		"billingFactor":   policy.factor,
+		"billingMode":     mode,
+		"billingFactor":   factor,
 		"since":           since,
 		"interfaces":      ifaces,
 		"nicRx":           liveRx,
@@ -501,8 +554,6 @@ func (s *StatsService) ResetTrafficCalibration() error {
 	curRx, curTx, ifaces, err := nicCountersReader(nicFilter)
 
 	calibrationMu.Lock()
-	defer calibrationMu.Unlock()
-
 	ensureCalibrationLoadedLocked(db)
 	calibrationState.persisted = TrafficCalibrationPersisted{
 		Since: time.Now().Unix(),
@@ -516,6 +567,21 @@ func (s *StatsService) ResetTrafficCalibration() error {
 	} else {
 		calibrationState.hasLastNic = false
 	}
-	persistCalibrationLocked(db)
+	calibrationState.persistGen++
+	gen := calibrationState.persistGen
+	snapshot := calibrationState.persisted
+	calibrationState.dirtyPending = false
+	calibrationState.lastPersist = time.Now()
+	calibrationMu.Unlock()
+
+	if pErr := persistCalibrationSnapshot(db, snapshot, gen); pErr != nil {
+		calibrationMu.Lock()
+		if calibrationState.db == db && calibrationState.persistGen == gen {
+			calibrationState.dirtyPending = true
+			calibrationState.lastPersist = time.Time{}
+		}
+		calibrationMu.Unlock()
+		return pErr
+	}
 	return nil
 }

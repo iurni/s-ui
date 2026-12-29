@@ -24,19 +24,14 @@ func (s *StatsJob) Run() {
 	hasDepleted, err := s.StatsService.SaveStatsCheckDeplete(s.enableTraffic, s.bucketSeconds)
 	if err != nil {
 		logger.Warning("Get stats failed: ", err)
-		return
 	}
-	if !hasDepleted {
-		return
-	}
-	inboundIds, err := s.ClientService.DepleteClients()
-	if err != nil {
-		logger.Warning("Immediate disable depleted users failed: ", err)
-		return
-	}
-	if len(inboundIds) > 0 {
-		if err := s.InboundService.SyncInboundsUsers(inboundIds); err != nil {
-			logger.Error("unable to update inbound users after depletion: ", err)
+	if hasDepleted {
+		if err := s.ClientService.DepleteAndSync(&s.InboundService); err != nil {
+			logger.Error("Immediate disable depleted users / sync failed: ", err)
 		}
+		return
+	}
+	if err := s.InboundService.SyncInboundsUsersWithRetry(nil); err != nil {
+		logger.Error("unable to retry inbound users sync: ", err)
 	}
 }

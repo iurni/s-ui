@@ -367,6 +367,25 @@ func (h *routingHolder) closePart(name string) error {
 	return h.current().scopes[name].Close()
 }
 
+// closeActive marks the holder closed and cancels the active generation's
+// context after its parts have closed, so nothing waiting on it outlives Box.
+func (h *routingHolder) closeActive() {
+	h.access.Lock()
+	h.closed = true
+	for gen := range h.preparing {
+		gen.cancel()
+	}
+	for gen, timer := range h.retiring {
+		timer.Stop()
+		_ = gen.close()
+		delete(h.retiring, gen)
+	}
+	h.access.Unlock()
+	if cur := h.current(); cur != nil && cur.cancel != nil {
+		cur.cancel()
+	}
+}
+
 // PreparedRouting is a generation that is up and waits to be used. It has to
 // be applied or discarded.
 type PreparedRouting struct {

@@ -8,6 +8,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -152,18 +153,24 @@ var closeWait = C.StopTimeout
 // and none of those may be left waiting on somebody else's connection.
 func (s *componentScopes) closeScope(scope *adapter.Scope) error {
 	closed := make(chan error, 1)
-	go func() { closed <- scope.Close() }()
+	var done atomic.Bool
+	go func() {
+		err := scope.Close()
+		if done.CompareAndSwap(false, true) {
+			closed <- err
+		} else if err != nil {
+			s.logger.Error(err)
+		}
+	}()
 	timer := time.NewTimer(closeWait)
 	defer timer.Stop()
 	select {
 	case err := <-closed:
 		return err
 	case <-timer.C:
-		go func() {
-			if err := <-closed; err != nil {
-				s.logger.Error(err)
-			}
-		}()
-		return nil
+		if done.CompareAndSwap(false, true) {
+			return nil
+		}
+		return <-closed
 	}
 }

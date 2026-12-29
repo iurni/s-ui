@@ -336,3 +336,101 @@ func TestMaintenanceEndsAnInFlightStart(t *testing.T) {
 		t.Error("the core is running in maintenance")
 	}
 }
+
+// A detached restartWithStored queued behind an in-flight start must abort
+// cleanly once BeginShutdown is called, so APP.Stop can wait for detached
+// goroutines and stop the core without anything resurrecting it afterwards.
+func TestShutdownGatePreventsDetachedResurrection(t *testing.T) {
+	s := lifecycleService(t)
+	EndShutdown()
+	t.Cleanup(EndShutdown)
+
+	lifecycleMu.Lock()
+	detached.Go(func() {
+		_ = s.restartWithStored()
+	})
+	// Give restartWithStored a moment to enter its TryLock loop.
+	time.Sleep(80 * time.Millisecond)
+
+	BeginShutdown()
+	lifecycleMu.Unlock()
+
+	if !WaitDetached(5 * time.Second) {
+		t.Fatal("WaitDetached timed out; restartWithStored did not abort on shutdown")
+	}
+	if corePtr.IsRunning() {
+		t.Fatal("detached restartWithStored resurrected the core after BeginShutdown")
+	}
+
+	// StartCore must also refuse to start while shutting down.
+	if err := s.StartCore(); err != nil {
+		t.Fatalf("StartCore during shutdown: %v", err)
+	}
+	if corePtr.IsRunning() {
+		t.Fatal("StartCore started the core during shutdown")
+	}
+
+	// EndShutdown restores normal start behavior (for RestartApp).
+	EndShutdown()
+	if err := s.StartCore(); err != nil {
+		t.Fatalf("StartCore after EndShutdown: %v", err)
+	}
+	if !corePtr.IsRunning() {
+		t.Fatal("expected core to start after EndShutdown")
+	}
+}
+
+// restartWithStored delegates to startCoreLocked so a failed restart arms the
+// watchdog cooldown consistently instead of letting CheckCoreJob hammer every 5s.
+func TestRestartWithStoredArmsCooldownOnFailure(t *testing.T) {
+	s := lifecycleService(t)
+	EndShutdown()
+	setFailTime(t, time.Time{})
+
+	// Store a valid-JSON base config that fails during Core.Start so
+	// startCoreLocked exercises the startWithUsers error path.
+	if err := s.SettingService.SetConfig(`{"log":{"level":"not-a-valid-level"}}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.restartWithStored(); err == nil {
+		t.Fatal("expected restartWithStored to fail on unstartable config")
+	}
+	if !coolingDown() {
+		t.Fatal("expected failed restartWithStored to arm startCooldown")
+	}
+}
+
+// Back-to-back saves while the core is stopped (and starting asynchronously)
+// must never drop the second saved object if the first save's async start
+// publishes a box built from pre-commit DB state.
+func TestBackToBackSavesDuringAsyncStartApplyBothObjects(t *testing.T) {
+	s := lifecycleService(t)
+	EndShutdown()
+
+	for round := 0; round < 3; round++ {
+		if corePtr.IsRunning() {
+			if err := s.StopCore(); err != nil {
+				t.Fatalf("round %d stop: %v", round, err)
+			}
+		}
+		tagA := fmt.Sprintf("out-a-%d", round)
+		tagB := fmt.Sprintf("out-b-%d", round)
+		if _, err := s.Save("outbounds", "new", []byte(fmt.Sprintf(`{"type":"direct","tag":%q}`, tagA)), "", "admin", "localhost", ""); err != nil {
+			t.Fatalf("round %d save %s: %v", round, tagA, err)
+		}
+		if _, err := s.Save("outbounds", "new", []byte(fmt.Sprintf(`{"type":"direct","tag":%q}`, tagB)), "", "admin", "localhost", ""); err != nil {
+			t.Fatalf("round %d save %s: %v", round, tagB, err)
+		}
+		mustFinish(t, "back-to-back async start", detached.Wait)
+		box := corePtr.GetInstance()
+		if box == nil {
+			t.Fatalf("round %d: core did not start", round)
+		}
+		if _, ok := box.Outbound().Outbound(tagA); !ok {
+			t.Fatalf("round %d: outbound %s missing from running core", round, tagA)
+		}
+		if _, ok := box.Outbound().Outbound(tagB); !ok {
+			t.Fatalf("round %d: outbound %s missing from running core (lost-save race)", round, tagB)
+		}
+	}
+}

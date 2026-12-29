@@ -264,7 +264,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 
 func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	session, closer, found := h.quic.Lookup(source)
-	if !found || !h.sessions.Allowed(session) {
+	if !found {
+		usersession.Reject(conn, onClose)
+		return
+	}
+	login, _ := auth.UserFromContext[usersession.Login](ctx)
+	if !h.sessions.Admit(session, login, closer) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -279,25 +284,23 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
-	login, _ := auth.UserFromContext[usersession.Login](ctx)
 	if userName := login.User; userName != "" {
 		metadata.User = userName
-		h.sessions.Bind(userName, session)
-		h.sessions.Track(session, closer)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
-	}
-	if !h.sessions.Current(login) {
-		usersession.Reject(conn, onClose)
-		return
 	}
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
 func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	session, closer, found := h.quic.Lookup(source)
-	if !found || !h.sessions.Allowed(session) {
+	if !found {
+		usersession.Reject(conn, onClose)
+		return
+	}
+	login, _ := auth.UserFromContext[usersession.Login](ctx)
+	if !h.sessions.Admit(session, login, closer) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -312,18 +315,11 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
-	login, _ := auth.UserFromContext[usersession.Login](ctx)
 	if userName := login.User; userName != "" {
 		metadata.User = userName
-		h.sessions.Bind(userName, session)
-		h.sessions.Track(session, closer)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
-	}
-	if !h.sessions.Current(login) {
-		usersession.Reject(conn, onClose)
-		return
 	}
 	h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }

@@ -497,3 +497,82 @@ func TestHotRemoveLastOutbound(t *testing.T) {
 		t.Fatalf("stop: %v", err)
 	}
 }
+
+// ReplaceOutbound used to close the old outbound before starting the new one:
+// when the replacement failed in Start(), the old lifecycle outbound remained
+// registered as active/default in a permanently closed state (every dial failed
+// with net.ErrClosed). It also skipped endpoint-tag collision and dependency
+// checks and could match the hidden fallback.
+func TestReplaceOutboundFailureKeepsOldLifecycleOutboundAlive(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(target.Close)
+
+	mieruPort := freePort(t)
+	mixedPort := freePort(t)
+	config := fmt.Sprintf(`{
+		"log":{"level":"error"},
+		"inbounds":[
+			{"type":"mieru","tag":"m-in","listen":"127.0.0.1","listen_port":%d,"transport":"TCP","users":[{"name":"alice","password":"secret-password"}]},
+			{"type":"mixed","tag":"mix","listen":"127.0.0.1","listen_port":%d}
+		],
+		"outbounds":[
+			{"type":"mieru","tag":"m-out","server":"127.0.0.1","server_port":%d,"transport":"TCP","username":"alice","password":"secret-password"},
+			{"type":"direct","tag":"direct"}
+		],
+		"endpoints":[%s],
+		"route":{
+			"rules":[{"inbound":["m-in"],"outbound":"direct"}],
+			"final":"m-out"
+		}
+	}`, mieruPort, mixedPort, mieruPort, hotTestEndpoint("wg"))
+
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+	if err := c.Start([]byte(config)); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	proxyURL, _ := url.Parse(fmt.Sprint("http://127.0.0.1:", mixedPort))
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}}
+	checkProxy := func(step string) {
+		t.Helper()
+		resp, err := client.Get(target.URL)
+		if err != nil {
+			t.Fatalf("%s: request via mieru outbound failed: %v", step, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: unexpected status %d", step, resp.StatusCode)
+		}
+	}
+
+	checkProxy("before failed replace")
+
+	// 1. Endpoint tag collision must be rejected.
+	err := c.ReplaceOutbound("m-out", []byte(`{"type":"direct","tag":"wg"}`))
+	if err == nil || !strings.Contains(err.Error(), "duplicate outbound/endpoint tag") {
+		t.Fatalf("expected endpoint tag collision error, got: %v", err)
+	}
+
+	// 2. Replacement that passes construct & dependency lint but fails in Start()
+	//    (selector default not in outbounds) must leave old mieru outbound alive.
+	err = c.ReplaceOutbound("m-out", []byte(`{"type":"selector","tag":"m-out","outbounds":["direct"],"default":"nonexistent"}`))
+	if err == nil {
+		t.Fatal("expected selector with missing default to fail Start()")
+	}
+
+	// 3. Old lifecycle outbound must still dial cleanly (not net.ErrClosed).
+	checkProxy("after failed replace in Start()")
+
+	// 4. Hidden fallback must not be replaceable.
+	c2 := NewCore()
+	t.Cleanup(func() { _ = c2.Stop() })
+	if err := c2.Start([]byte(emptyCoreConfig)); err != nil {
+		t.Fatalf("start empty core: %v", err)
+	}
+	if err := c2.ReplaceOutbound("direct", []byte(`{"type":"direct","tag":"direct"}`)); err != os.ErrInvalid {
+		t.Fatalf("replacing hidden fallback returned %v, want os.ErrInvalid", err)
+	}
+}

@@ -48,3 +48,59 @@ func TestResetSettingsKeepsBookkeepingRows(t *testing.T) {
 		t.Error("reset kept an operator-facing setting it should have cleared")
 	}
 }
+
+func TestGetFinalSubURIElidesDefaultPorts(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "test.db")); err != nil {
+		t.Fatal(err)
+	}
+	s := &SettingService{}
+
+	// HTTP on port 80 omits :80, brackets bare IPv6.
+	if err := s.setString("subPort", "80"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetFinalSubURI("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "http://example.com/sub/" {
+		t.Fatalf("HTTP :80 subURI = %q, want http://example.com/sub/", got)
+	}
+	gotV6, err := s.GetFinalSubURI("2001:db8::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotV6 != "http://[2001:db8::1]/sub/" {
+		t.Fatalf("HTTP :80 IPv6 subURI = %q, want http://[2001:db8::1]/sub/", gotV6)
+	}
+
+	// HTTPS on port 443 omits :443.
+	if err := s.setString("subPort", "443"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.setString("subCertFile", "/tmp/cert.pem"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.setString("subKeyFile", "/tmp/key.pem"); err != nil {
+		t.Fatal(err)
+	}
+	gotHTTPS, err := s.GetFinalSubURI("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotHTTPS != "https://example.com/sub/" {
+		t.Fatalf("HTTPS :443 subURI = %q, want https://example.com/sub/", gotHTTPS)
+	}
+
+	// Non-default port is kept.
+	if err := s.setString("subPort", "2096"); err != nil {
+		t.Fatal(err)
+	}
+	gotCustom, err := s.GetFinalSubURI("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCustom != "https://example.com:2096/sub/" {
+		t.Fatalf("HTTPS :2096 subURI = %q, want https://example.com:2096/sub/", gotCustom)
+	}
+}

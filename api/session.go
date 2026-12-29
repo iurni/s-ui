@@ -15,6 +15,7 @@ import (
 
 const (
 	loginSession = "LOGIN_SESSION"
+	loginUserKey = "s-ui.loginUser"
 )
 
 func init() {
@@ -105,7 +106,11 @@ func SetLoginUser(c *gin.Context, userName string, maxAge int) error {
 	s := sessions.Default(c)
 	s.Set(loginSession, token)
 	s.Options(sessionOptions(c, maxAge))
-	return s.Save()
+	if err := s.Save(); err != nil {
+		return err
+	}
+	c.Set(loginUserKey, userName)
+	return nil
 }
 
 func SetMaxAge(c *gin.Context) error {
@@ -124,10 +129,15 @@ func SetMaxAge(c *gin.Context) error {
 // The cookie now holds a token that is looked up for every request, in a
 // record the server is able to remove.
 func GetLoginUser(c *gin.Context) string {
+	if cached, ok := c.Get(loginUserKey); ok {
+		userName, _ := cached.(string)
+		return userName
+	}
 	userName, err := sessionUser(c)
 	if err != nil {
 		return ""
 	}
+	c.Set(loginUserKey, userName)
 	return userName
 }
 
@@ -157,5 +167,6 @@ func ClearSession(c *gin.Context) error {
 	o.MaxAge = -1
 	s.Options(o)
 	s.Save()
+	c.Set(loginUserKey, "")
 	return err
 }

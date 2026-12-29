@@ -1,91 +1,101 @@
 package core
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-// silentServer takes a request and never replies to it. The first request to
-// come in closes requested.
-func silentServer(t *testing.T) (url string, requested chan struct{}) {
-	t.Helper()
-	requested = make(chan struct{})
-	release := make(chan struct{})
-	var first sync.Once
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		first.Do(func() { close(requested) })
-		<-release
-	}))
-	t.Cleanup(func() {
-		close(release)
-		server.Close()
-	})
-	return server.URL, requested
-}
-
-func remoteRuleSetConfig(url string, port int) []byte {
-	return []byte(fmt.Sprintf(`{"log":{"level":"error"},
-		"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":%d}],
-		"route":{"rule_set":[{"type":"remote","tag":"ads","format":"source","url":%q}],
-			"rules":[{"rule_set":["ads"],"action":"reject"}]}}`, port, url))
-}
-
-// startResult calls Start and gives back what it returned. A Start that is
-// still running after the given time fails the test: that long, its callers
-// would be sitting on the lifecycle lock.
-func startResult(t *testing.T, c *Core, config []byte, within time.Duration, meanwhile func()) error {
-	t.Helper()
-	result := make(chan error, 1)
-	go func() { result <- c.Start(config) }()
-	if meanwhile != nil {
-		meanwhile()
-	}
-	select {
-	case err := <-result:
-		return err
-	case <-time.After(within):
-		t.Fatalf("Start has not returned after %v", within)
-		return nil
-	}
-}
-
-// Starting the core downloads its remote rule-sets. A rule-set server that
-// accepted the request and then sent nothing held Start for good, and with it
-// the lifecycle lock of whoever called it: a stop, a restart, maintenance and
-// a save all waited, and the panel could not exit. They cancel the start.
-func TestCancelStart(t *testing.T) {
-	url, requested := silentServer(t)
+func TestStopCancelsBoxAndRoutingContext(t *testing.T) {
 	c := NewCore()
 	t.Cleanup(func() { _ = c.Stop() })
 
-	// Nothing is starting yet
-	c.CancelStart()
-
-	err := startResult(t, c, remoteRuleSetConfig(url, freePort(t)), 5*time.Second, func() {
-		<-requested
-		c.CancelStart()
-	})
-	if err == nil || !strings.Contains(err.Error(), "cancelled") {
-		t.Fatalf("start: %v, want it cancelled", err)
-	}
-	if c.IsRunning() || c.GetInstance() != nil {
-		t.Error("a cancelled start is published")
-	}
-
-	// A core that has finished starting is out of CancelStart's reach
-	if err = c.Start([]byte(emptyCoreConfig)); err != nil {
+	if err := c.Start([]byte(emptyCoreConfig)); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	c.CancelStart()
-	if !c.IsRunning() {
-		t.Error("CancelStart stopped a running core")
+	box := c.GetInstance()
+	if box == nil {
+		t.Fatal("expected live box")
 	}
-	if err = c.GetInstance().scope.Context().Err(); err != nil {
-		t.Errorf("CancelStart cancelled the context of a running core: %v", err)
+	boxCtx := box.scope.Context()
+	routingCtx := box.routing.current().scopes[partRouter].Context()
+	if boxCtx.Err() != nil {
+		t.Fatalf("box context cancelled before Stop: %v", boxCtx.Err())
+	}
+	if routingCtx.Err() != nil {
+		t.Fatalf("routing context cancelled before Stop: %v", routingCtx.Err())
+	}
+
+	if err := c.Stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if boxCtx.Err() == nil {
+		t.Fatal("expected box root context to be cancelled after Stop")
+	}
+	if routingCtx.Err() == nil {
+		t.Fatal("expected active routing context to be cancelled after Stop")
+	}
+}
+
+func TestCancelStartDuringFinishStartWithdrawsBox(t *testing.T) {
+	asked := make(chan struct{}, 1)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case asked <- struct{}{}:
+		default:
+		}
+		<-release
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(func() {
+		releaseOnce()
+		host.Close()
+	})
+
+	inbound, controller := freePort(t), freePort(t)
+	config := dashboardConfig(t, inbound, controller, host.URL)
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+
+	started := make(chan error, 1)
+	go func() {
+		started <- c.Start(config)
+	}()
+
+	select {
+	case <-asked:
+	case err := <-started:
+		t.Fatalf("start returned before dashboard download: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for dashboard download")
+	}
+
+	// Cancel during finishStart(). Even though sing-box logs & swallows
+	// dashboard download errors and finishStart() returns nil, Core.Start must
+	// notice the cancellation, withdraw & close the box, and return an error.
+	c.CancelStart()
+	releaseOnce()
+
+	select {
+	case err := <-started:
+		if err == nil {
+			t.Fatal("expected Start to return an error after CancelStart during finishStart")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return after CancelStart during finishStart")
+	}
+
+	if c.IsRunning() || c.GetInstance() != nil {
+		t.Fatal("expected cancelled Start to leave core stopped with no live instance")
+	}
+	if portBound(inbound) {
+		t.Fatal("expected inbound port to be closed after cancelled Start")
+	}
+	if portBound(controller) {
+		t.Fatal("expected controller port to be closed after cancelled Start")
 	}
 }

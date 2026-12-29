@@ -652,8 +652,13 @@ func parseMieruLink(u *url.URL, i int) (*map[string]interface{}, string, error) 
 			if part == "" {
 				continue
 			}
-			if strings.Contains(part, "-") {
-				portRanges = append(portRanges, part)
+			if startStr, endStr, isRange := strings.Cut(part, "-"); isRange {
+				start, err1 := strconv.Atoi(strings.TrimSpace(startStr))
+				end, err2 := strconv.Atoi(strings.TrimSpace(endStr))
+				if err1 != nil || err2 != nil || start < 1 || start > 65535 || end < 1 || end > 65535 || start > end {
+					return nil, "", common.NewError("Invalid mierus port")
+				}
+				portRanges = append(portRanges, fmt.Sprintf("%d-%d", start, end))
 				continue
 			}
 			p, err := strconv.Atoi(part)

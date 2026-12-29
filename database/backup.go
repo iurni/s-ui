@@ -25,7 +25,7 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-func GetDb(exclude string) ([]byte, error) {
+func createBackupFile(exclude string) (string, func(), error) {
 	excluded := make(map[string]bool)
 	for _, name := range strings.Split(exclude, ",") {
 		name = strings.TrimSpace(name)
@@ -38,20 +38,26 @@ func GetDb(exclude string) ([]byte, error) {
 	// used to render the same name and delete the file from under each other.
 	dir, err := filepath.Abs(filepath.Dir(os.Args[0]))
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	tmp, err := os.CreateTemp(dir, config.GetName()+"-backup-*.db")
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	dbPath := tmp.Name()
 	// SQLite opens the path itself; this handle only reserves the name.
 	tmp.Close()
-	defer os.Remove(dbPath)
 
-	backupDb, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
+	keepFile := false
+	defer func() {
+		if !keepFile {
+			_ = os.Remove(dbPath)
+		}
+	}()
+
+	backupDb, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{Logger: gormlogger.Discard})
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	backupClosed := false
 	closeBackup := func() {
@@ -65,27 +71,67 @@ func GetDb(exclude string) ([]byte, error) {
 	}
 	defer closeBackup()
 
-	// Same list InitDB migrates, so no table can be live but unbacked-up.
-	if err = backupDb.AutoMigrate(schemaModels()...); err != nil {
-		return nil, err
+	if err = backupDb.Exec("PRAGMA synchronous=OFF;").Error; err != nil {
+		return "", nil, err
 	}
 
-	for _, t := range schema() {
-		if excluded[t.name] || t.copyRows == nil {
-			continue
+	// Same list InitDB migrates, so no table can be live but unbacked-up.
+	if err = backupDb.AutoMigrate(schemaModels()...); err != nil {
+		return "", nil, err
+	}
+
+	err = backupDb.Transaction(func(tx *gorm.DB) error {
+		for _, t := range schema() {
+			if excluded[t.name] || t.copyRows == nil {
+				continue
+			}
+			if err := t.copyRows(db, tx); err != nil {
+				return common.NewErrorf("backing up %s: %v", t.name, err)
+			}
 		}
-		if err := t.copyRows(db, backupDb); err != nil {
-			return nil, common.NewErrorf("backing up %s: %v", t.name, err)
-		}
+		return nil
+	})
+	if err != nil {
+		return "", nil, err
 	}
 
 	// Fold the WAL in, or the bytes read below miss whatever is still in it.
 	if err = backupDb.Exec("PRAGMA wal_checkpoint(TRUNCATE);").Error; err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	closeBackup()
 
+	keepFile = true
+	return dbPath, func() { _ = os.Remove(dbPath) }, nil
+}
+
+func GetDb(exclude string) ([]byte, error) {
+	dbPath, cleanup, err := createBackupFile(exclude)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
 	return os.ReadFile(dbPath)
+}
+
+// WriteDb streams a freshly generated backup database directly to w without
+// reading the entire SQLite file into memory.
+func WriteDb(w io.Writer, exclude string) error {
+	dbPath, cleanup, err := createBackupFile(exclude)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	f, err := os.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	_, err = io.Copy(w, f)
+	return err
 }
 
 // ImportDB replaces the live database with the upload and restarts the app.
@@ -306,7 +352,7 @@ func keepSessions(path string) error {
 		err = candidate.Where("1 = 1").Delete(&model.Session{}).Error
 	}
 	if err == nil && len(sessions) > 0 {
-		err = candidate.Create(&sessions).Error
+		err = candidate.CreateInBatches(&sessions, 500).Error
 	}
 	if err != nil {
 		return common.NewErrorf("Error keeping sessions: %v", err)

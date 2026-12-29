@@ -45,20 +45,49 @@ const defaultJson = `
 }
 `
 
+func newDefaultJsonConfig() map[string]interface{} {
+	return map[string]interface{}{
+		"inbounds": []interface{}{
+			map[string]interface{}{
+				"type":                     "tun",
+				"address":                  []interface{}{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
+				"mtu":                      9000,
+				"auto_route":               true,
+				"strict_route":             false,
+				"endpoint_independent_nat": false,
+				"stack":                    "system",
+				"platform": map[string]interface{}{
+					"http_proxy": map[string]interface{}{
+						"enabled":     true,
+						"server":      "127.0.0.1",
+						"server_port": 2080,
+					},
+				},
+			},
+			map[string]interface{}{
+				"type":        "mixed",
+				"listen":      "127.0.0.1",
+				"listen_port": 2080,
+				"users":       []interface{}{},
+			},
+		},
+	}
+}
+
 type JsonService struct {
 	service.SettingService
 	LinkService
 }
 
 func (j *JsonService) GetJson(subId string, format string) (*string, []string, error) {
-	var jsonConfig map[string]interface{}
-
 	client, inDatas, err := j.getData(subId)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	outbounds, outTags, err := j.getOutbounds(client.Config, inDatas, nodeRemark(&j.SettingService, client))
+	snap := loadSubSettings(database.GetDB())
+
+	outbounds, outTags, err := j.getOutboundsWithOpts(client.Config, inDatas, remarkFromSnap(snap, client), false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -71,21 +100,16 @@ func (j *JsonService) GetJson(subId string, format string) (*string, []string, e
 
 	j.addDefaultOutbounds(outbounds, outTags)
 
-	err = json.Unmarshal([]byte(defaultJson), &jsonConfig)
-	if err != nil {
-		return nil, nil, err
-	}
-
+	jsonConfig := newDefaultJsonConfig()
 	jsonConfig["outbounds"] = outbounds
 
 	// Add other objects from settings
-	j.addOthers(&jsonConfig, outboundTagSet(*outbounds))
+	_ = j.addOthersFromSnap(&jsonConfig, outboundTagSet(*outbounds), snap)
 
 	result, _ := json.MarshalIndent(jsonConfig, "", "  ")
 	resultStr := string(result)
 
-	updateInterval, _ := j.SettingService.GetSubUpdates()
-	headers := util.GetHeaders(client, updateInterval)
+	headers := util.GetHeaders(client, snap.updates)
 
 	return &resultStr, headers, nil
 }
@@ -121,10 +145,10 @@ func renameTakenTags(outbounds []map[string]interface{}, tags []string, taken []
 	}
 }
 
-// nodeRemark is the remark node names are prefixed with: the client's own, or
-// none when the subRemarkPrefix setting turns the prefix off.
-func nodeRemark(settings *service.SettingService, client *model.Client) string {
-	if !settings.SubRemarkPrefix(database.GetDB()) {
+// remarkFromSnap is the remark node names are prefixed with: the client's own,
+// or none when the subRemarkPrefix setting turns the prefix off.
+func remarkFromSnap(snap *subSettingsSnapshot, client *model.Client) string {
+	if !snap.remarkPrefix {
 		return ""
 	}
 	return client.Remark
@@ -160,6 +184,10 @@ func applyDefaultHost(out map[string]interface{}) {
 }
 
 func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*model.Inbound, clientRemark string) (*[]map[string]interface{}, *[]string, error) {
+	return j.getOutboundsWithOpts(clientConfig, inbounds, clientRemark, false)
+}
+
+func (j *JsonService) getOutboundsWithOpts(clientConfig json.RawMessage, inbounds []*model.Inbound, clientRemark string, forClash bool) (*[]map[string]interface{}, *[]string, error) {
 	var outbounds []map[string]interface{}
 	var configs map[string]interface{}
 	var outTags []string
@@ -177,6 +205,20 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 		err = json.Unmarshal(inData.OutJson, &outbound)
 		if err != nil {
 			return nil, nil, err
+		}
+		// For Clash, restore the server certificate on pinned inbounds directly
+		// in memory (addTls omits it for sing-box, yet Clash's fingerprint
+		// hashes the certificate itself). Done before per-address overrides so
+		// an address with its own pin still clears the inbound certificate.
+		if forClash && inData.Tls != nil {
+			if tlsObj, ok := outbound["tls"].(map[string]interface{}); ok && tlsObj["certificate_public_key_sha256"] != nil {
+				var tlsServer map[string]interface{}
+				if json.Unmarshal(inData.Tls.Server, &tlsServer) == nil {
+					if certPEM := util.CertPEMFromTLS(tlsServer); certPEM != "" {
+						tlsObj["certificate"] = certPEM
+					}
+				}
+			}
 		}
 		protocol, _ := outbound["type"].(string)
 		if protocol == "naive" {
@@ -429,6 +471,10 @@ func rulesWithKnownOutbound(rules []interface{}, tags map[string]bool) []interfa
 }
 
 func (j *JsonService) addOthers(jsonConfig *map[string]interface{}, outboundTags map[string]bool) error {
+	return j.addOthersFromSnap(jsonConfig, outboundTags, loadSubSettings(database.GetDB()))
+}
+
+func (j *JsonService) addOthersFromSnap(jsonConfig *map[string]interface{}, outboundTags map[string]bool, snap *subSettingsSnapshot) error {
 	// Default routing rules, used only when the template doesn't define its own.
 	// When the template provides `rules`, they are used verbatim so the user has
 	// full control over ordering (e.g. rules before sniff) and which rules exist.
@@ -453,19 +499,14 @@ func (j *JsonService) addOthers(jsonConfig *map[string]interface{}, outboundTags
 		"rules":                 defaultRules,
 	}
 
-	othersStr, err := j.SettingService.GetSubJsonExt()
-	if err != nil {
-		return err
-	}
-	if len(othersStr) == 0 {
+	if len(snap.jsonExtStr) == 0 {
 		(*jsonConfig)["route"] = route
 		return nil
 	}
-	var othersJson map[string]interface{}
-	err = json.Unmarshal([]byte(othersStr), &othersJson)
-	if err != nil {
-		return err
+	if snap.jsonExtErr != nil {
+		return snap.jsonExtErr
 	}
+	othersJson := snap.jsonExt
 	if _, ok := othersJson["log"]; ok {
 		(*jsonConfig)["log"] = othersJson["log"]
 	}

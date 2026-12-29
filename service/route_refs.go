@@ -128,6 +128,24 @@ func routeReferences(tx *gorm.DB, tag string) (use tagUse, err error) {
 		use.routing = use.routing || options.Detour == tag
 		use.held = use.held || options.Endpoint == tag
 	}
+	// A baidu outbound resolves its fallback outbound once on start and keeps
+	// the handle, so deleting, renaming, or editing the fallback requires
+	// checking and restarting the core.
+	var baiduOutbounds []model.Outbound
+	if err = tx.Model(model.Outbound{}).Where("type = ?", "baidu").Order("id").Find(&baiduOutbounds).Error; err != nil {
+		return use, err
+	}
+	for _, out := range baiduOutbounds {
+		var options struct {
+			Fallback string `json:"fallback"`
+		}
+		if json.Unmarshal(out.Options, &options) != nil || options.Fallback != tag {
+			continue
+		}
+		use.refs = append(use.refs, "outbound ["+out.Tag+"]")
+		use.box = true
+		use.held = true
+	}
 	return use, nil
 }
 

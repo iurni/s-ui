@@ -94,13 +94,14 @@ func (m *ServiceManager) Create(ctx context.Context, logger log.ContextLogger, t
 		}
 	}
 	m.access.Lock()
-	defer m.access.Unlock()
 	if _, loaded = m.serviceByTag[tag]; loaded {
+		m.access.Unlock()
 		return E.Append(E.New("duplicate service tag: ", tag), m.scopes.close(service), func(err error) error {
 			return E.Cause(err, "close ", serviceName(service))
 		})
 	}
 	m.services = append(slices.Clone(m.services), service)
 	m.serviceByTag[tag] = service
+	m.access.Unlock()
 	return nil
 }

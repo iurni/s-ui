@@ -260,3 +260,179 @@ func TestFailedStartChargesTrafficOfStartedInbounds(t *testing.T) {
 		t.Fatalf("expected the %d bytes alice downloaded before the start failed to be charged, got %d", size, got.Down)
 	}
 }
+
+func TestSaveDrainedBatchUpdateAndDepletion(t *testing.T) {
+	db := clientTestDB(t)
+	const totalUsers = 120
+	clients := make([]model.Client, 0, totalUsers)
+	for i := 0; i < totalUsers; i++ {
+		vol := int64(1 << 30)
+		if i == 77 {
+			vol = 500 // will cross volume quota
+		}
+		clients = append(clients, model.Client{
+			Enable:   true,
+			Name:     fmt.Sprintf("batch-u-%03d", i),
+			Volume:   vol,
+			Inbounds: []byte("[]"),
+			Links:    []byte("[]"),
+			Config:   []byte("{}"),
+		})
+	}
+	if err := db.CreateInBatches(&clients, 100).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		statsMu.Lock()
+		pendingStats = nil
+		statsMu.Unlock()
+	})
+
+	now := time.Now().Unix()
+	drained := make([]model.Stats, 0, totalUsers*2)
+	for i := 0; i < totalUsers; i++ {
+		tag := fmt.Sprintf("batch-u-%03d", i)
+		switch {
+		case i%3 == 0:
+			// up only
+			drained = append(drained, model.Stats{DateTime: now, Resource: "user", Tag: tag, Direction: true, Traffic: int64(100 + i)})
+		case i%3 == 1:
+			// down only
+			drained = append(drained, model.Stats{DateTime: now, Resource: "user", Tag: tag, Direction: false, Traffic: int64(200 + i)})
+		default:
+			// both directions (includes i == 77: 77%3 == 2 -> up 300 + down 400 = 700 > 500)
+			drained = append(drained,
+				model.Stats{DateTime: now, Resource: "user", Tag: tag, Direction: true, Traffic: 300},
+				model.Stats{DateTime: now, Resource: "user", Tag: tag, Direction: false, Traffic: 400},
+			)
+		}
+	}
+
+	svc := &StatsService{}
+	hasDepleted, err := svc.saveDrained(drained, true, 60)
+	if err != nil {
+		t.Fatalf("saveDrained: %v", err)
+	}
+	if !hasDepleted {
+		t.Fatal("expected hasDepleted == true when batch-u-077 crossed quota")
+	}
+
+	var stored []model.Client
+	if err := db.Order("name ASC").Find(&stored).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != totalUsers {
+		t.Fatalf("stored count = %d, want %d", len(stored), totalUsers)
+	}
+	for i, c := range stored {
+		if c.OnlineAt == 0 {
+			t.Fatalf("user %s online_at not updated", c.Name)
+		}
+		var wantUp, wantDown int64
+		switch i % 3 {
+		case 0:
+			wantUp = int64(100 + i)
+		case 1:
+			wantDown = int64(200 + i)
+		default:
+			wantUp, wantDown = 300, 400
+		}
+		if c.Up != wantUp || c.Down != wantDown {
+			t.Fatalf("user %s: got up=%d down=%d, want up=%d down=%d", c.Name, c.Up, c.Down, wantUp, wantDown)
+		}
+	}
+}
+
+func TestGetStatsSQLDownsamplingParity(t *testing.T) {
+	db := clientTestDB(t)
+	now := int64(1_700_000_000)
+	start := now - 30*86400
+
+	// Seed 10,000 rows spanning 30d across user, inbound, outbound (endpoint) plus boundary rows.
+	rows := make([]model.Stats, 0, 10020)
+	for i := 0; i < 5000; i++ {
+		ts := start + int64(i+1)*500
+		rows = append(rows,
+			model.Stats{DateTime: ts, Resource: "user", Tag: "alice", Direction: true, Traffic: int64(i%97 + 1)},
+			model.Stats{DateTime: ts, Resource: "user", Tag: "alice", Direction: false, Traffic: int64(i%53 + 2)},
+		)
+	}
+	// Boundary rows: exactly at start (must be excluded since date_time > startTime),
+	// at start+1, and exactly at endTime (must be included since date_time <= endTime).
+	rows = append(rows,
+		model.Stats{DateTime: start, Resource: "user", Tag: "alice", Direction: true, Traffic: 99999},
+		model.Stats{DateTime: start + 1, Resource: "user", Tag: "alice", Direction: true, Traffic: 11},
+		model.Stats{DateTime: now, Resource: "user", Tag: "alice", Direction: false, Traffic: 22},
+		model.Stats{DateTime: now + 60, Resource: "user", Tag: "alice", Direction: false, Traffic: 88888},
+		model.Stats{DateTime: start + 1000, Resource: "inbound", Tag: "wg0", Direction: true, Traffic: 100},
+		model.Stats{DateTime: start + 1000, Resource: "outbound", Tag: "wg0", Direction: true, Traffic: 250},
+		model.Stats{DateTime: start + 1000, Resource: "outbound", Tag: "wg0", Direction: false, Traffic: 400},
+		model.Stats{DateTime: start + 2000, Resource: "inbound", Tag: "in-1", Direction: false, Traffic: 777},
+		model.Stats{DateTime: start + 2000, Resource: "outbound", Tag: "out-1", Direction: true, Traffic: 888},
+	)
+	if err := db.CreateInBatches(&rows, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &StatsService{}
+	cases := []struct {
+		name     string
+		resource string
+		tag      string
+		start    int64
+		end      int64
+	}{
+		{"user 30d + boundaries", "user", "alice", start, now},
+		{"inbound", "inbound", "in-1", start, now},
+		{"outbound", "outbound", "out-1", start, now},
+		{"endpoint combines inbound+outbound", "endpoint", "wg0", start, now},
+		{"empty range", "user", "nobody", start, now},
+		{"narrow 120s range", "user", "alice", start, start + 120},
+	}
+
+	bucketSeconds, _ := (&SettingService{}).GetStatsBucketSeconds()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAny, err := svc.GetStats(tc.resource, tc.tag, 24*30, tc.start, tc.end)
+			if err != nil {
+				t.Fatalf("GetStats: %v", err)
+			}
+			got := gotAny.(map[string]any)
+
+			// Compute reference using original Go downsampleStats.
+			resources := []string{tc.resource}
+			if tc.resource == "endpoint" {
+				resources = []string{"inbound", "outbound"}
+			}
+			var raw []model.Stats
+			if err := db.Model(model.Stats{}).
+				Where("resource IN ? AND tag = ? AND date_time > ? AND date_time <= ?", resources, tc.tag, tc.start, tc.end).
+				Order("date_time ASC").Scan(&raw).Error; err != nil {
+				t.Fatal(err)
+			}
+			numBuckets := 360
+			if maxB := (tc.end - tc.start) / bucketSeconds; maxB < int64(numBuckets) {
+				numBuckets = int(maxB)
+			}
+			if numBuckets < 1 {
+				numBuckets = 1
+			}
+			want := svc.downsampleStats(raw, tc.start, tc.end, numBuckets).(map[string]any)
+
+			if got["startTime"] != want["startTime"] || got["bucketSpan"] != want["bucketSpan"] || got["numBuckets"] != want["numBuckets"] {
+				t.Fatalf("meta mismatch: got=%+v want=%+v", got, want)
+			}
+			gotStats := got["stats"].(map[int64][]int64)
+			wantStats := want["stats"].(map[int64][]int64)
+			if len(gotStats) != len(wantStats) {
+				t.Fatalf("bucket count mismatch: got %d, want %d", len(gotStats), len(wantStats))
+			}
+			for b, w := range wantStats {
+				g, ok := gotStats[b]
+				if !ok || len(g) != 2 || g[0] != w[0] || g[1] != w[1] {
+					t.Fatalf("bucket %d mismatch: got %v, want %v", b, g, w)
+				}
+			}
+		})
+	}
+}

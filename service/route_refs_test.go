@@ -2,12 +2,14 @@ package service
 
 import (
 	"encoding/json"
-	"gorm.io/gorm"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database/model"
+
+	"gorm.io/gorm"
 )
 
 // sing-box refuses to build a box whose route names a missing outbound, so the
@@ -309,4 +311,64 @@ func TestRuleSelectorsBlockRename(t *testing.T) {
 			t.Fatalf("client: %v", err)
 		}
 	})
+}
+
+func TestBaiduFallbackReferenceBlocksDeleteRenameAndBadEdit(t *testing.T) {
+	db := clientTestDB(t)
+	prev := corePtr
+	corePtr = core.NewCore()
+	t.Cleanup(func() {
+		WaitDetached(2 * time.Second)
+		_ = corePtr.Stop()
+		corePtr = prev
+	})
+
+	setFullConfig(t, `{"log":{"level":"error"},"route":{"final":"direct"}}`)
+	fb := model.Outbound{Type: "direct", Tag: "fb-tcp", Options: json.RawMessage(`{}`)}
+	if err := db.Create(&fb).Error; err != nil {
+		t.Fatal(err)
+	}
+	bd := model.Outbound{
+		Type:    "baidu",
+		Tag:     "bd-out",
+		Options: json.RawMessage(`{"server":"127.0.0.1","server_port":443,"secret":"sec","fallback":"fb-tcp"}`),
+	}
+	if err := db.Create(&bd).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	use, err := routeReferences(db, "fb-tcp")
+	if err != nil {
+		t.Fatalf("routeReferences: %v", err)
+	}
+	if !use.box || !use.held {
+		t.Fatalf("baidu fallback routeReferences: box=%v held=%v, want both true", use.box, use.held)
+	}
+	if !strings.Contains(strings.Join(use.refs, ", "), "outbound [bd-out]") {
+		t.Fatalf("refs = %v, want outbound [bd-out]", use.refs)
+	}
+
+	outSvc := &OutboundService{}
+	if err := outSvc.Save(db, "del", json.RawMessage(`"fb-tcp"`)); err == nil || !strings.Contains(err.Error(), "outbound [bd-out]") {
+		t.Fatalf("deleting baidu fallback should be blocked, got: %v", err)
+	}
+	renamePayload, _ := json.Marshal(map[string]any{"id": fb.Id, "type": "direct", "tag": "fb-renamed"})
+	if err := outSvc.Save(db, "edit", renamePayload); err == nil || !strings.Contains(err.Error(), "outbound [bd-out]") {
+		t.Fatalf("renaming baidu fallback should be blocked, got: %v", err)
+	}
+
+	// ConfigService checkEdit rejects editing fb-tcp into another baidu outbound,
+	// which baidu's fallback validation forbids.
+	cfgSvc := &ConfigService{}
+	badEdit, _ := json.Marshal(map[string]any{
+		"id":          fb.Id,
+		"type":        "baidu",
+		"tag":         "fb-tcp",
+		"server":      "127.0.0.1",
+		"server_port": 444,
+		"secret":      "sec2",
+	})
+	if _, err := cfgSvc.Save("outbounds", "edit", badEdit, "", "admin", "localhost", ""); err == nil {
+		t.Fatal("editing baidu fallback into another baidu outbound should be rejected")
+	}
 }

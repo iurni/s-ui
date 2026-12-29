@@ -3,6 +3,7 @@ package core
 import (
 	"github.com/alireza0/s-ui/core/usersession"
 	"github.com/alireza0/s-ui/logger"
+	"github.com/alireza0/s-ui/util/common"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
@@ -19,15 +20,22 @@ func (c *Core) AddInbound(config []byte) error {
 	if err != nil {
 		return err
 	}
+	return box.AddInbound(config)
+}
+
+func (b *Box) AddInbound(config []byte) error {
+	if b == nil {
+		return common.NewError("sing-box is not running")
+	}
 	var inbound_config option.Inbound
-	if err = inbound_config.UnmarshalJSONContext(box.scope.Context(), config); err != nil {
+	if err := inbound_config.UnmarshalJSONContext(b.scope.Context(), config); err != nil {
 		return err
 	}
 
-	err = box.inbound.Create(
-		box.scope.Context(),
-		box.inboundRouter,
-		box.logFactory.NewLogger("inbound/"+inbound_config.Type+"["+inbound_config.Tag+"]"),
+	err := b.inbound.Create(
+		b.scope.Context(),
+		b.inboundRouter,
+		b.logFactory.NewLogger("inbound/"+inbound_config.Type+"["+inbound_config.Tag+"]"),
 		inbound_config.Tag,
 		inbound_config.Type,
 		inbound_config.Options)
@@ -37,7 +45,7 @@ func (c *Core) AddInbound(config []byte) error {
 	// Only once it was created: a refused duplicate leaves the users of the
 	// inbound that holds the tag alone.
 	names, listed := inboundUserNames(inbound_config.Options)
-	box.sessionTracker.setInboundUsers(inbound_config.Tag, names, listed)
+	b.sessionTracker.setInboundUsers(inbound_config.Tag, names, listed)
 	return nil
 }
 
@@ -46,20 +54,27 @@ func (c *Core) RemoveInbound(tag string) error {
 	if err != nil {
 		return err
 	}
+	return box.RemoveInbound(tag)
+}
+
+func (b *Box) RemoveInbound(tag string) error {
+	if b == nil {
+		return common.NewError("sing-box is not running")
+	}
 	logger.Info("remove inbound: ", tag)
 	// What the inbound has accepted outlives it, for a save that changed
 	// nothing its clients logged in with; CloseByInbound ends it.
-	inbound, found := box.inbound.Get(tag)
+	inbound, found := b.inbound.Get(tag)
 	holder, holds := inbound.(usersession.AcceptedHolder)
 	if found && holds {
 		holder.AcceptedConns().Retire()
 	}
-	err = box.inbound.Remove(tag)
+	err := b.inbound.Remove(tag)
 	// An empty list rather than none: what the removed inbound still holds is
 	// turned away until a replacement brings users of its own.
-	box.sessionTracker.setInboundUsers(tag, map[string]struct{}{}, true)
+	b.sessionTracker.setInboundUsers(tag, map[string]struct{}{}, true)
 	if found && holds {
-		box.sessionTracker.retire(tag, holder.AcceptedConns())
+		b.sessionTracker.retire(tag, holder.AcceptedConns())
 	}
 	return err
 }

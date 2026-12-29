@@ -61,14 +61,15 @@ func OpenDB(dbPath string) error {
 	if strings.Contains(dbPath, "?") {
 		sep = "&"
 	}
-	// _cache_size=-200 caps each connection's page cache at ~200 KiB
-	// (default is ~2 MiB), reducing memory amplification if a connection
-	// escapes the pool.
+	// _synchronous=NORMAL avoids per-commit fsync under WAL while preserving
+	// database integrity on process crashes (backups/imports run TRUNCATE checkpoints).
+	// _cache_size=-4000 caps each connection's page cache at ~4 MiB, avoiding
+	// B-tree thrashing on stats/clients scans with MaxIdleConns=2 (~8 MiB idle).
 	// _txlock=immediate makes transactions take the write lock up front.
 	// Deferred transactions that read first and then write (e.g. the deplete
 	// job) cannot wait on the lock upgrade and fail instantly with "database
 	// is locked" whenever another writer (stats job) is active (#1209).
-	dsn := dbPath + sep + "_busy_timeout=10000&_journal_mode=WAL&_cache_size=-200&_txlock=immediate"
+	dsn := dbPath + sep + "_busy_timeout=10000&_journal_mode=WAL&_synchronous=NORMAL&_cache_size=-4000&_txlock=immediate"
 	var err error
 	db, err = gorm.Open(sqlite.Open(dsn), c)
 	if err != nil {
@@ -122,6 +123,14 @@ func InitDB(dbPath string) error {
 	if err != nil {
 		return err
 	}
+	for _, idxSQL := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_clients_delay_start ON clients(id) WHERE enable = 1 AND delay_start = 1",
+		"CREATE INDEX IF NOT EXISTS idx_clients_auto_reset ON clients(next_reset) WHERE delay_start = 0 AND auto_reset = 1 AND reset_days > 0",
+	} {
+		if err = db.Exec(idxSQL).Error; err != nil {
+			return err
+		}
+	}
 	err = initUser()
 	if err != nil {
 		return err
@@ -134,6 +143,18 @@ func InitDB(dbPath string) error {
 func dedupStats() error {
 	if !db.Migrator().HasTable(&model.Stats{}) {
 		return nil
+	}
+
+	var indexes []struct {
+		Name   string `gorm:"column:name"`
+		Unique int    `gorm:"column:unique"`
+	}
+	if err := db.Raw("PRAGMA index_list('stats')").Scan(&indexes).Error; err == nil {
+		for _, idx := range indexes {
+			if idx.Name == "idx_stats_bucket" && idx.Unique == 1 {
+				return nil
+			}
+		}
 	}
 
 	var dupGroups int64

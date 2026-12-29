@@ -2,16 +2,20 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 
 	"github.com/sagernet/sing-box/adapter"
+	"gorm.io/gorm"
 )
 
 func TestApplyTrafficBillingModesAndMultipliers(t *testing.T) {
@@ -365,5 +369,152 @@ func TestTrafficBillingSettingsValidation(t *testing.T) {
 	}
 	if (*all)["trafficBillingMode"] != BillingModeTwoWay {
 		t.Fatalf("trafficBillingMode = %q, want %q", (*all)["trafficBillingMode"], BillingModeTwoWay)
+	}
+}
+
+func TestCalibrationDebounceAndNonBlockingRead(t *testing.T) {
+	db := settingTestDB(t)
+
+	prevReader := nicCountersReader
+	var mockRx, mockTx uint64 = 1000, 1000
+	nicCountersReader = func(filter string) (uint64, uint64, []string, error) {
+		return mockRx, mockTx, []string{"eth0"}, nil
+	}
+	t.Cleanup(func() {
+		nicCountersReader = prevReader
+		calibrationMu.Lock()
+		calibrationState.loaded = false
+		calibrationState.db = nil
+		calibrationMu.Unlock()
+	})
+
+	// Count writes to settings for trafficCalibrationKey.
+	var writes atomic.Int64
+	if err := db.Callback().Create().After("gorm:create").Register("test:count_cal_create", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "settings" {
+			writes.Add(1)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Callback().Update().After("gorm:update").Register("test:count_cal_update", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "settings" {
+			writes.Add(1)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Baseline + first dirty sample persists once (lastPersist was zero).
+	recordCalibrationSample(db, 0, 0)
+	mockRx += 500
+	mockTx += 500
+	recordCalibrationSample(db, 500, 500)
+	firstWrites := writes.Load()
+	if firstWrites == 0 {
+		t.Fatal("expected initial calibration sample to persist")
+	}
+
+	// Repeated samples with rawProxyTotal > 0 within <30s must NOT write to SQLite.
+	for i := 0; i < 5; i++ {
+		mockRx += 100
+		mockTx += 100
+		recordCalibrationSample(db, 100, 100)
+	}
+	if got := writes.Load(); got != firstWrites {
+		t.Fatalf("calibration persisted %d extra times inside 30s debounce window (want 0)", got-firstWrites)
+	}
+
+	// forcePersist=true flushes immediately.
+	recordCalibrationSampleWithFilter(db, "", 50, 50, true)
+	if got := writes.Load(); got <= firstWrites {
+		t.Fatalf("forcePersist=true did not flush calibration to SQLite")
+	}
+
+	// GetTrafficCalibration must not block while calibrationPersistMu is held (simulated slow SQLite write).
+	calibrationPersistMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		_ = (&ServerService{}).GetTrafficCalibration()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		calibrationPersistMu.Unlock()
+		t.Fatal("GetTrafficCalibration blocked while calibrationPersistMu was held")
+	}
+
+	// An older in-flight persist snapshot (stale gen) must NOT overwrite a newer ResetTrafficCalibration.
+	calibrationMu.Lock()
+	staleGen := calibrationState.persistGen
+	staleSnap := calibrationState.persisted
+	calibrationMu.Unlock()
+	calibrationPersistMu.Unlock()
+
+	if err := (&StatsService{}).ResetTrafficCalibration(); err != nil {
+		t.Fatalf("ResetTrafficCalibration: %v", err)
+	}
+	if err := persistCalibrationSnapshot(db, staleSnap, staleGen); err != nil {
+		t.Fatalf("stale persistCalibrationSnapshot: %v", err)
+	}
+	var row model.Setting
+	if err := db.Where("key = ?", trafficCalibrationKey).First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	var stored TrafficCalibrationPersisted
+	if err := json.Unmarshal([]byte(row.Value), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.RawProxy != 0 || stored.BilledUser != 0 || stored.NicTx != 0 {
+		t.Fatalf("stale in-flight persist overwrote reset calibration: %+v", stored)
+	}
+
+	// ResetTrafficCalibration must return DB errors instead of swallowing them.
+	if err := db.Callback().Update().Before("gorm:update").Register("test:fail_cal_reset", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "settings" {
+			_ = tx.AddError(errors.New("simulated write failure"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&StatsService{}).ResetTrafficCalibration(); err == nil {
+		t.Fatal("expected ResetTrafficCalibration to return DB error")
+	}
+}
+
+func TestInboundAndOutboundEditTrafficRateToZero(t *testing.T) {
+	inSvc := enableTestService(t)
+	outSvc := &OutboundService{}
+	db := database.GetDB()
+
+	saveInbound(t, inSvc, "new", `{"type":"mixed","tag":"in-edit-zero","traffic_rate":1.25,"listen":"::","listen_port":11091}`)
+	var inRow model.Inbound
+	if err := db.Where("tag = ?", "in-edit-zero").First(&inRow).Error; err != nil {
+		t.Fatal(err)
+	}
+	saveInbound(t, inSvc, "edit", `{"id":`+itoa(inRow.Id)+`,"type":"mixed","tag":"in-edit-zero","traffic_rate":0,"listen":"::","listen_port":11091}`)
+	if err := db.Where("id = ?", inRow.Id).First(&inRow).Error; err != nil {
+		t.Fatal(err)
+	}
+	if inRow.TrafficRate != 0 {
+		t.Fatalf("inbound edited traffic_rate = %v, want 0", inRow.TrafficRate)
+	}
+
+	if err := outSvc.Save(db, "new", json.RawMessage(`{"type":"direct","tag":"out-edit-zero","traffic_rate":2.5}`)); err != nil {
+		t.Fatal(err)
+	}
+	var outRow model.Outbound
+	if err := db.Where("tag = ?", "out-edit-zero").First(&outRow).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := outSvc.Save(db, "edit", json.RawMessage(`{"id":`+itoa(outRow.Id)+`,"type":"direct","tag":"out-edit-zero","traffic_rate":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Where("id = ?", outRow.Id).First(&outRow).Error; err != nil {
+		t.Fatal(err)
+	}
+	if outRow.TrafficRate != 0 {
+		t.Fatalf("outbound edited traffic_rate = %v, want 0", outRow.TrafficRate)
 	}
 }

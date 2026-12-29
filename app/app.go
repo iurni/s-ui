@@ -2,6 +2,7 @@ package app
 
 import (
 	"log"
+	"time"
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/core"
@@ -54,6 +55,9 @@ func (a *APP) Init() error {
 }
 
 func (a *APP) Start() error {
+	// Clear any shutdown gate left by a previous Stop() (e.g. RestartApp).
+	service.EndShutdown()
+
 	loc, err := a.SettingService.GetTimeLocation()
 	if err != nil {
 		return err
@@ -76,11 +80,16 @@ func (a *APP) Start() error {
 
 	err = a.webServer.Start()
 	if err != nil {
+		a.cronJob.StopWait(5 * time.Second)
 		return err
 	}
 
 	err = a.subServer.Start()
 	if err != nil {
+		if stopErr := a.webServer.Stop(); stopErr != nil {
+			logger.Warning("rollback Web Server err:", stopErr)
+		}
+		a.cronJob.StopWait(5 * time.Second)
 		return err
 	}
 
@@ -107,11 +116,35 @@ func (a *APP) Stop() {
 	if err != nil {
 		logger.Warning("stop Web Server err:", err)
 	}
-	// Not before the servers: each of them can wait 30s for a request that is
-	// still in progress, and clients go on using the core meanwhile, so the
-	// stats and depletion jobs must run until then. Not after the core either,
-	// or the watchdog would start it again.
-	a.cronJob.Stop()
+	// Block new core starts and abort queued detached restarts/reloads before
+	// draining cron jobs and detached goroutines, so nothing can resurrect the
+	// core after StopCore returns.
+	service.BeginShutdown()
+	// Stop scheduling new ticks, then cancel any in-flight core start so a
+	// CheckCoreJob or detached restart stuck on a remote host unblocks and does
+	// not deadlock waiting for cron/detached completion.
+	cronCtx := a.cronJob.StopScheduling()
+	if a.core != nil {
+		a.core.CancelStart()
+	}
+	const shutdownDrainTimeout = 15 * time.Second
+	deadline := time.Now().Add(shutdownDrainTimeout)
+	if cronCtx != nil {
+		timer := time.NewTimer(time.Until(deadline))
+		select {
+		case <-cronCtx.Done():
+		case <-timer.C:
+			logger.Warning("timed out waiting for cron jobs to finish")
+		}
+		timer.Stop()
+	}
+	if remaining := time.Until(deadline); remaining > 0 {
+		if !service.WaitDetached(remaining) {
+			logger.Warning("timed out waiting for detached core tasks to finish")
+		}
+	} else if !service.WaitDetached(100 * time.Millisecond) {
+		logger.Warning("timed out waiting for detached core tasks to finish")
+	}
 	err = a.configService.StopCore()
 	if err != nil {
 		logger.Warning("stop Core err:", err)

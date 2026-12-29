@@ -4,7 +4,7 @@ import "encoding/json"
 
 type Setting struct {
 	Id    uint   `json:"id" form:"id" gorm:"primaryKey;autoIncrement"`
-	Key   string `json:"key" form:"key"`
+	Key   string `json:"key" form:"key" gorm:"index"`
 	Value string `json:"value" form:"value"`
 }
 
@@ -17,7 +17,7 @@ type Tls struct {
 
 type User struct {
 	Id         uint   `json:"id" form:"id" gorm:"primaryKey;autoIncrement"`
-	Username   string `json:"username" form:"username"`
+	Username   string `json:"username" form:"username" gorm:"index"`
 	Password   string `json:"password" form:"password"`
 	LastLogins string `json:"lastLogin"`
 }
@@ -29,8 +29,8 @@ type User struct {
 // is how the server ends a login, at logout and when the credentials change.
 type Session struct {
 	Token    string `json:"-" gorm:"primaryKey"`
-	Username string `json:"username"`
-	Expiry   int64  `json:"expiry"`
+	Username string `json:"username" gorm:"index"`
+	Expiry   int64  `json:"expiry" gorm:"index"`
 }
 
 type Client struct {
@@ -79,9 +79,9 @@ type Stats struct {
 
 type Changes struct {
 	Id       uint64          `json:"id" gorm:"primaryKey;autoIncrement"`
-	DateTime int64           `json:"dateTime"`
-	Actor    string          `json:"actor"`
-	Key      string          `json:"key"`
+	DateTime int64           `json:"dateTime" gorm:"index"`
+	Actor    string          `json:"actor" gorm:"index"`
+	Key      string          `json:"key" gorm:"index"`
 	Action   string          `json:"action"`
 	Obj      json.RawMessage `json:"obj"`
 }
@@ -91,6 +91,6 @@ type Tokens struct {
 	Desc   string `json:"desc" form:"desc"`
 	Token  string `json:"token" form:"token"`
 	Expiry int64  `json:"expiry" form:"expiry"`
-	UserId uint   `json:"userId" form:"userId"`
+	UserId uint   `json:"userId" form:"userId" gorm:"index"`
 	User   *User  `json:"user" gorm:"foreignKey:UserId;references:Id"`
 }

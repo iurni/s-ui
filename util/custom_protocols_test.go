@@ -251,3 +251,60 @@ func TestExternalSubKeepsCustomProtocols(t *testing.T) {
 		t.Errorf("types = %v, want %v", types, want)
 	}
 }
+
+func TestParseMieruLinkRejectsInvalidPortRanges(t *testing.T) {
+	badLinks := []string{
+		"mierus://u:p@example.com?port=-1&protocol=TCP",
+		"mierus://u:p@example.com?port=abc-def&protocol=TCP",
+		"mierus://u:p@example.com?port=60000-100&protocol=TCP",
+		"mierus://u:p@example.com?port=1-99999&protocol=TCP",
+		"mierus://u:p@example.com?port=0-100&protocol=TCP",
+		"mierus://u:p@example.com?port=100-200-300&protocol=TCP",
+	}
+	for _, link := range badLinks {
+		if _, _, err := GetOutbound(link, 0); err == nil {
+			t.Errorf("expected invalid mierus port range %q to be rejected", link)
+		}
+	}
+
+	// Valid range still works.
+	out, _, err := GetOutbound("mierus://u:p@example.com?port=20000-20010&protocol=UDP#ok", 0)
+	if err != nil {
+		t.Fatalf("valid mierus range rejected: %v", err)
+	}
+	if ports, _ := (*out)["server_ports"].([]string); !reflect.DeepEqual(ports, []string{"20000-20010"}) {
+		t.Fatalf("server_ports = %#v, want [20000-20010]", (*out)["server_ports"])
+	}
+}
+
+func TestMieruStringListenPorts(t *testing.T) {
+	inbound := &model.Inbound{
+		Type:    "mieru",
+		Tag:     "mieru-str",
+		Options: json.RawMessage(`{"listen_port": 0, "listen_ports": "20000-20010", "transport": "TCP"}`),
+		OutJson: json.RawMessage(`{}`),
+		Addrs:   json.RawMessage(`[{"server": "example.com", "server_port": 0, "remark": "str"}]`),
+	}
+	if err := FillOutJson(inbound, "example.com"); err != nil {
+		t.Fatalf("FillOutJson: %v", err)
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal(inbound.OutJson, &out); err != nil {
+		t.Fatal(err)
+	}
+	ports, ok := out["server_ports"].([]interface{})
+	if !ok || len(ports) != 1 || ports[0] != "20000-20010" {
+		t.Fatalf("mieruOut server_ports = %#v, want [20000-20010]", out["server_ports"])
+	}
+
+	clientCfg := json.RawMessage(`{"mieru":{"name":"alice","password":"pw"}}`)
+	links := LinkGenerator(clientCfg, inbound, "example.com", "alice")
+	if len(links) != 1 {
+		t.Fatalf("expected 1 mierus link for string listen_ports, got %v", links)
+	}
+	if parsed, _, err := GetOutbound(links[0], 0); err != nil {
+		t.Fatalf("generated link %q failed to parse: %v", links[0], err)
+	} else if gotPorts, _ := (*parsed)["server_ports"].([]string); !reflect.DeepEqual(gotPorts, []string{"20000-20010"}) {
+		t.Fatalf("round-trip server_ports = %#v, want [20000-20010]", (*parsed)["server_ports"])
+	}
+}

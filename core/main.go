@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/alireza0/s-ui/database/model"
@@ -153,18 +154,22 @@ func (c *Core) Start(sbConfig []byte) error {
 		cancel(err)
 		return err
 	}
+	instance.cancel = cancel
 	c.mu.Lock()
 	c.starting, c.cancelStart = instance, cancel
 	c.mu.Unlock()
-	defer func() {
+	clearStarting := func() {
 		c.mu.Lock()
 		if c.starting == instance {
 			c.starting, c.cancelStart = nil, nil
 		}
 		c.mu.Unlock()
-	}()
+	}
+	defer clearStarting()
 
 	if err = instance.start(); err != nil {
+		clearStarting()
+		startErr := startError(ctx, err)
 		_ = instance.Close()
 		// Failing is not the same as having served nobody. Inbounds come up in
 		// sequence and each one proxies from the moment it listens, so when a
@@ -177,7 +182,7 @@ func (c *Core) Start(sbConfig []byte) error {
 		c.orphanStats = append(c.orphanStats, orphan.Stats...)
 		c.orphanUserSamples = append(c.orphanUserSamples, orphan.UserSamples...)
 		c.mu.Unlock()
-		return startError(ctx, err)
+		return startErr
 	}
 
 	c.mu.Lock()
@@ -185,7 +190,16 @@ func (c *Core) Start(sbConfig []byte) error {
 	c.isRunning = true
 	c.mu.Unlock()
 
-	if err = instance.finishStart(); err != nil {
+	err = instance.finishStart()
+	// Disarm CancelStart before checking context.Cause: CancelStart invokes
+	// cancel under c.mu.RLock, so once clearStarting returns no concurrent
+	// CancelStart can cancel ctx behind a Start that is about to succeed.
+	clearStarting()
+	if err == nil {
+		err = context.Cause(ctx)
+	}
+	if err != nil {
+		startErr := startError(ctx, err)
 		// The box is visible by now, so it goes the way of a stopped one:
 		// taken back under the lock first, closed afterwards. What it counted
 		// since the last stats run is kept, as for a start that failed sooner.
@@ -195,7 +209,7 @@ func (c *Core) Start(sbConfig []byte) error {
 		c.orphanStats = append(c.orphanStats, orphan.Stats...)
 		c.orphanUserSamples = append(c.orphanUserSamples, orphan.UserSamples...)
 		c.mu.Unlock()
-		return startError(ctx, err)
+		return startErr
 	}
 	return nil
 }
@@ -207,6 +221,9 @@ var errStartCancelled = common.NewError("core start cancelled")
 // start failed.
 func startError(ctx context.Context, err error) error {
 	if cause := context.Cause(ctx); cause != nil {
+		if errors.Is(err, cause) {
+			return cause
+		}
 		return common.NewErrorf("%v: %v", cause, err)
 	}
 	return err
@@ -225,11 +242,13 @@ func (c *Core) CancelStart() {
 	}
 	c.mu.RLock()
 	instance, cancel := c.starting, c.cancelStart
+	if cancel != nil {
+		cancel(errStartCancelled)
+	}
 	c.mu.RUnlock()
 	if cancel == nil {
 		return
 	}
-	cancel(errStartCancelled)
 	instance.connection.CloseAll()
 }
 

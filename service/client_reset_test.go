@@ -422,3 +422,120 @@ func TestDepleteClientsWritesInBatches(t *testing.T) {
 		t.Errorf("%d disable changes recorded, want %d", count, expired)
 	}
 }
+
+func TestDepleteClientsSkipsWriteTxWhenIdle(t *testing.T) {
+	db := clientTestDB(t)
+	s := &ClientService{}
+
+	createClient(t, db, &model.Client{
+		Name:   "active-idle",
+		Enable: true,
+		Volume: 1 << 30,
+		Expiry: time.Now().Add(24 * time.Hour).Unix(),
+		Up:     100,
+		Down:   200,
+	})
+
+	// Hold an exclusive write transaction open on a second connection? Even simpler:
+	// hook sql via a GORM write/begin check or hold a write lock in another tx with
+	// zero busy timeout — here we verify a concurrent open write tx doesn't block
+	// DepleteClients() when nothing is due (because it never calls db.Begin()!).
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(4)
+
+	writeTx := db.Begin()
+	if err := writeTx.Error; err != nil {
+		t.Fatal(err)
+	}
+	defer writeTx.Rollback()
+
+	done := make(chan error, 1)
+	go func() {
+		ids, err := s.DepleteClients()
+		if err == nil && len(ids) != 0 {
+			err = fmt.Errorf("unexpected inbound ids: %v", ids)
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("idle DepleteClients failed while write tx was open: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle DepleteClients blocked waiting for a write lock instead of taking read-only fast path")
+	}
+}
+
+func TestDeleteLastInboundKeepsEmptyJSONArray(t *testing.T) {
+	db := clientTestDB(t)
+	s := &ClientService{}
+
+	inb := model.Inbound{Type: "mixed", Tag: "only-in", Enable: true, Options: json.RawMessage(`{}`)}
+	if err := db.Create(&inb).Error; err != nil {
+		t.Fatal(err)
+	}
+	c := createClient(t, db, &model.Client{
+		Name:     "solo",
+		Enable:   true,
+		Inbounds: json.RawMessage(fmt.Sprintf("[%d]", inb.Id)),
+		Links:    json.RawMessage(`[{"remark":"only-in","type":"local","uri":"socks://1"}]`),
+	})
+
+	if err := s.UpdateClientsOnInboundDelete(db, inb.Id, inb.Tag); err != nil {
+		t.Fatalf("UpdateClientsOnInboundDelete: %v", err)
+	}
+
+	got := reload(t, db, c.Id)
+	if string(got.Inbounds) != "[]" {
+		t.Fatalf("client.Inbounds = %q, want \"[]\" (not null)", string(got.Inbounds))
+	}
+	if string(got.Links) != "[]" {
+		t.Fatalf("client.Links = %q, want \"[]\" (not null)", string(got.Links))
+	}
+}
+
+func TestNewClientIgnoresPresetID(t *testing.T) {
+	db := clientTestDB(t)
+	s := &ClientService{}
+
+	orig := createClient(t, db, &model.Client{
+		Name:     "orig",
+		Enable:   true,
+		Up:       1234,
+		Down:     5678,
+		Inbounds: json.RawMessage(`[]`),
+		Links:    json.RawMessage(`[]`),
+		Config:   json.RawMessage(`{}`),
+	})
+
+	// "new" with preset id matching orig must insert a new row, not overwrite orig.
+	payload := fmt.Sprintf(`{"id":%d,"enable":true,"name":"cloned","inbounds":[],"links":[],"config":{}}`, orig.Id)
+	if _, err := s.Save(db, "new", json.RawMessage(payload), "localhost"); err != nil {
+		t.Fatalf("Save new with preset id: %v", err)
+	}
+	gotOrig := reload(t, db, orig.Id)
+	if gotOrig.Name != "orig" || gotOrig.Up != 1234 || gotOrig.Down != 5678 {
+		t.Fatalf("original client overwritten by Save new: %+v", gotOrig)
+	}
+
+	// "addbulk" with preset id matching orig must also insert a new row.
+	bulkPayload := fmt.Sprintf(`[{"id":%d,"enable":true,"name":"bulk-cloned","inbounds":[],"links":[],"config":{}}]`, orig.Id)
+	if _, err := s.Save(db, "addbulk", json.RawMessage(bulkPayload), "localhost"); err != nil {
+		t.Fatalf("Save addbulk with preset id: %v", err)
+	}
+	gotOrig = reload(t, db, orig.Id)
+	if gotOrig.Name != "orig" || gotOrig.Up != 1234 || gotOrig.Down != 5678 {
+		t.Fatalf("original client overwritten by Save addbulk: %+v", gotOrig)
+	}
+
+	var count int64
+	db.Model(model.Client{}).Count(&count)
+	if count != 3 {
+		t.Fatalf("client count = %d, want 3", count)
+	}
+}

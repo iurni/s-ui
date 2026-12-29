@@ -81,3 +81,36 @@ func TestExpandAllProxyTagIsLinear(t *testing.T) {
 		t.Fatalf("expanding %d names took %.0f allocations", len(tags), allocs)
 	}
 }
+
+func TestConvertToClashMetaInvalidOrEmptyYAMLNoPanic(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "test.db")); err != nil {
+		t.Fatal(err)
+	}
+	svc := &ClashService{}
+	outbounds := []map[string]interface{}{
+		{"type": "vless", "tag": "ok-node", "server": "a.com", "server_port": 443, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"},
+		// Missing tag and non-string tag must not panic.
+		{"type": "trojan", "server": "b.com", "server_port": 443, "password": "pw"},
+		{"type": "trojan", "tag": 12345, "server": "c.com", "server_port": 443, "password": "pw"},
+	}
+
+	// Malformed YAML returns error without panicking.
+	if _, err := svc.ConvertToClashMeta(&outbounds, ":\n  - [unterminated"); err == nil {
+		t.Fatal("expected error for malformed YAML")
+	}
+
+	// Comment-only / whitespace-only YAML produces valid YAML without nil-map panic.
+	for _, emptyYAML := range []string{"", "   \n# just a comment\n"} {
+		out, err := svc.ConvertToClashMeta(&outbounds, emptyYAML)
+		if err != nil {
+			t.Fatalf("ConvertToClashMeta(%q) failed: %v", emptyYAML, err)
+		}
+		var parsed map[string]interface{}
+		if err := yaml.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Fatalf("invalid output YAML: %v", err)
+		}
+		if proxies, ok := parsed["proxies"].([]interface{}); !ok || len(proxies) != 3 {
+			t.Fatalf("proxies = %v, want 3 entries", parsed["proxies"])
+		}
+	}
+}

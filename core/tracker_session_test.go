@@ -303,3 +303,109 @@ func TestSessionTrackerClosesSessionsOpenedDuringSweep(t *testing.T) {
 		t.Fatalf("%d connections were dropped by the tracker without being closed", open)
 	}
 }
+
+func TestSessionTrackerPrunesIdleCountersWithoutLosingLiveTraffic(t *testing.T) {
+	tracker := NewSessionTracker()
+
+	// Rejected user must not allocate any counters.
+	tracker.setInboundUsers("in-rej", map[string]struct{}{}, true)
+	rejClient, rejServer := net.Pipe()
+	defer rejClient.Close()
+	defer rejServer.Close()
+	if _, _, ok := tracker.enterConnection(t.Context(), rejServer, adapter.InboundContext{Inbound: "in-rej", User: "ghost"}); ok {
+		t.Fatal("expected ghost user to be rejected")
+	}
+	tracker.countersMu.RLock()
+	if len(tracker.inbounds) != 0 || len(tracker.userInbounds) != 0 {
+		tracker.countersMu.RUnlock()
+		t.Fatalf("rejected user polluted counters: inbounds=%d userInbounds=%d", len(tracker.inbounds), len(tracker.userInbounds))
+	}
+	tracker.countersMu.RUnlock()
+
+	// Live idle session must survive 5+ empty drains and keep counting afterwards.
+	liveClient, liveConn := trackConn(t, tracker, "in-live", "alice")
+	defer liveClient.Close()
+	defer liveConn.Close()
+
+	// Short-lived session that sends traffic and closes.
+	shortClient, shortConn := trackConn(t, tracker, "in-short", "bob")
+	defer shortClient.Close()
+	go func() { _, _ = shortClient.Write([]byte("123456")) }()
+	buf := make([]byte, 6)
+	if _, err := shortConn.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := shortConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drain 1: collects bob's 6 bytes; alice is live & idle (refs > 0).
+	d1 := tracker.GetStatsWithSamples()
+	var bobStatUp, bobSampleUp int64
+	for _, st := range d1.Stats {
+		if st.Resource == "user" && st.Tag == "bob" && st.Direction {
+			bobStatUp += st.Traffic
+		}
+	}
+	for _, sm := range d1.UserSamples {
+		if sm.User == "bob" {
+			bobSampleUp += sm.Up
+		}
+	}
+	if bobStatUp != 6 || bobSampleUp != 6 {
+		t.Fatalf("drain 1 bob stats=%d samples=%d, want 6/6", bobStatUp, bobSampleUp)
+	}
+
+	// Drain 2 (cycle 1 of bob idle) -> bob still present (1-cycle grace).
+	_ = tracker.GetStatsWithSamples()
+	tracker.countersMu.RLock()
+	_, bobPresentAfter1 := tracker.userInbounds[userInboundKey{user: "bob", inbound: "in-short"}]
+	tracker.countersMu.RUnlock()
+	if !bobPresentAfter1 {
+		t.Fatal("bob counter pruned after only 1 empty drain; expected 2-cycle grace")
+	}
+
+	// Drain 3..7: bob must be pruned on cycle 2; alice's live idle session must survive all drains.
+	for i := 0; i < 5; i++ {
+		d := tracker.GetStatsWithSamples()
+		// Stats[user] must never appear without matching UserSamples.
+		if len(d.Stats) != 0 || len(d.UserSamples) != 0 {
+			t.Fatalf("empty drain %d returned unexpected data: %+v", i, d)
+		}
+	}
+
+	tracker.countersMu.RLock()
+	_, bobStillThere := tracker.userInbounds[userInboundKey{user: "bob", inbound: "in-short"}]
+	_, bobRouteStillThere := tracker.userRoutes[userRouteKey{user: "bob", inbound: "in-short", outbound: "direct"}]
+	_, bobInStillThere := tracker.inbounds["in-short"]
+	_, aliceStillThere := tracker.userInbounds[userInboundKey{user: "alice", inbound: "in-live"}]
+	tracker.countersMu.RUnlock()
+	if bobStillThere || bobRouteStillThere || bobInStillThere {
+		t.Fatalf("expected bob's closed counters to be pruned: ui=%v ur=%v in=%v", bobStillThere, bobRouteStillThere, bobInStillThere)
+	}
+	if !aliceStillThere {
+		t.Fatal("expected alice's live idle session counter to survive 5+ drains")
+	}
+
+	// Alice now sends traffic after being idle for 5+ drains; every byte must be billed consistently.
+	go func() { _, _ = liveClient.Write([]byte("alive!!")) }()
+	buf2 := make([]byte, 7)
+	if _, err := liveConn.Read(buf2); err != nil {
+		t.Fatal(err)
+	}
+	dFinal := tracker.GetStatsWithSamples()
+	var aliceStatUp, aliceSampleUp int64
+	for _, st := range dFinal.Stats {
+		if st.Resource == "user" && st.Tag == "alice" && st.Direction {
+			aliceStatUp += st.Traffic
+		}
+	}
+	for _, sm := range dFinal.UserSamples {
+		if sm.User == "alice" {
+			aliceSampleUp += sm.Up
+		}
+	}
+	if aliceStatUp != 7 || aliceSampleUp != 7 {
+		t.Fatalf("live idle session after 5 drains: stats=%d samples=%d, want 7/7", aliceStatUp, aliceSampleUp)
+	}
+}

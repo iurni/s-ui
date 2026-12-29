@@ -38,13 +38,15 @@ type connEnds struct {
 // The record belongs to the process, not to a Box: while a box is replaced its
 // connections stay open and the next box is already starting.
 var dialed = struct {
-	access    sync.Mutex
-	open      map[*dialedConn]struct{}
-	closed    map[connEnds]time.Time
-	lastSweep time.Time
+	access     sync.RWMutex
+	openByEnds map[connEnds]*dialedConn
+	pending    map[*dialedConn]struct{}
+	closed     map[connEnds]time.Time
+	lastSweep  time.Time
 }{
-	open:   make(map[*dialedConn]struct{}),
-	closed: make(map[connEnds]time.Time),
+	openByEnds: make(map[connEnds]*dialedConn),
+	pending:    make(map[*dialedConn]struct{}),
+	closed:     make(map[connEnds]time.Time),
 }
 
 // Dialed reports whether the connection a listener on this host accepted from
@@ -75,25 +77,65 @@ const (
 	dialedAddressPoll  = 5 * time.Millisecond
 )
 
+type pendingPromotion struct {
+	conn *dialedConn
+	ends connEnds
+}
+
 // dialedLookup reports whether want is a connection the core dialed, and
-// whether an open one does not know its local address yet.
+// whether an open TFO connection to the same remote does not know its local
+// address yet.
 func dialedLookup(want connEnds) (found bool, unknown bool) {
 	now := time.Now()
-	dialed.access.Lock()
-	defer dialed.access.Unlock()
-	if closedAt, ok := dialed.closed[want]; ok && now.Sub(closedAt) <= dialedLinger {
+	dialed.access.RLock()
+	if _, ok := dialed.openByEnds[want]; ok {
+		dialed.access.RUnlock()
 		return true, false
 	}
-	// Ask each connection for its ends here rather than when it is recorded:
-	// with tcp_fast_open it has none until its first write.
-	for conn := range dialed.open {
+	if closedAt, ok := dialed.closed[want]; ok && now.Sub(closedAt) <= dialedLinger {
+		dialed.access.RUnlock()
+		return true, false
+	}
+	if len(dialed.pending) == 0 {
+		dialed.access.RUnlock()
+		return false, false
+	}
+	var promote []pendingPromotion
+	for conn := range dialed.pending {
 		ends := conn.ends()
 		if ends == want {
-			return true, false
+			found = true
+			if ends.local.IsValid() && ends.local.Port() != 0 && ends.remote.IsValid() {
+				promote = append(promote, pendingPromotion{conn: conn, ends: ends})
+			}
+			break
 		}
-		if !ends.local.IsValid() || ends.local.Port() == 0 {
+		if ends.local.IsValid() && ends.local.Port() != 0 && ends.remote.IsValid() {
+			promote = append(promote, pendingPromotion{conn: conn, ends: ends})
+			continue
+		}
+		// Skip TFO connections whose known remote differs from want.remote so
+		// unrelated outbound TFO dials never stall a panel loopback lookup.
+		if !ends.remote.IsValid() || ends.remote == want.remote {
 			unknown = true
 		}
+	}
+	dialed.access.RUnlock()
+
+	if len(promote) > 0 {
+		dialed.access.Lock()
+		for _, item := range promote {
+			if _, stillPending := dialed.pending[item.conn]; stillPending {
+				delete(dialed.pending, item.conn)
+				item.conn.cachedEnds = item.ends
+				item.conn.indexed = true
+				dialed.openByEnds[item.ends] = item.conn
+			}
+		}
+		dialed.access.Unlock()
+	}
+	if found {
+		return true, false
 	}
 	return false, unknown
 }
@@ -137,8 +179,15 @@ func (m *dialRecorder) TrackConn(conn net.Conn) net.Conn {
 	// Connected UDP sockets are handed over as well; the panel never asks about those.
 	if _, isUDP := conn.LocalAddr().(*net.UDPAddr); !isUDP {
 		recorded := &dialedConn{Conn: conn}
+		ends := recorded.ends()
 		dialed.access.Lock()
-		dialed.open[recorded] = struct{}{}
+		if ends.local.IsValid() && ends.local.Port() != 0 && ends.remote.IsValid() {
+			recorded.cachedEnds = ends
+			recorded.indexed = true
+			dialed.openByEnds[ends] = recorded
+		} else {
+			dialed.pending[recorded] = struct{}{}
+		}
 		dialed.access.Unlock()
 		conn = recorded
 	}
@@ -147,6 +196,9 @@ func (m *dialRecorder) TrackConn(conn net.Conn) net.Conn {
 
 type dialedConn struct {
 	net.Conn
+	// cachedEnds and indexed are guarded by dialed.access.
+	cachedEnds connEnds
+	indexed    bool
 }
 
 func (c *dialedConn) ends() connEnds {
@@ -156,10 +208,17 @@ func (c *dialedConn) ends() connEnds {
 func (c *dialedConn) Close() error {
 	now := time.Now()
 	dialed.access.Lock()
-	if _, open := dialed.open[c]; open {
-		delete(dialed.open, c)
+	if c.indexed {
+		if dialed.openByEnds[c.cachedEnds] == c {
+			delete(dialed.openByEnds, c.cachedEnds)
+		}
+		c.indexed = false
 		sweepDialedLocked(now)
-		if ends := c.ends(); ends.local.IsValid() {
+		dialed.closed[c.cachedEnds] = now
+	} else if _, pending := dialed.pending[c]; pending {
+		delete(dialed.pending, c)
+		sweepDialedLocked(now)
+		if ends := c.ends(); ends.local.IsValid() && ends.local.Port() != 0 && ends.remote.IsValid() {
 			dialed.closed[ends] = now
 		}
 	}

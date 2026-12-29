@@ -83,15 +83,36 @@ func inboundUserNames(options any) (map[string]struct{}, bool) {
 // that its sessions are not checked. It returns what was recorded before, for
 // a caller that has to put it back.
 func (t *SessionTracker) setInboundUsers(tag string, users map[string]struct{}, listed bool) (map[string]struct{}, bool) {
-	t.access.Lock()
-	defer t.access.Unlock()
+	t.sessionsMu.Lock()
+	defer t.sessionsMu.Unlock()
 	previous, hadPrevious := t.inboundUsers[tag]
 	if listed {
 		t.inboundUsers[tag] = users
 	} else {
 		delete(t.inboundUsers, tag)
 	}
+	snap := make(map[string]map[string]struct{}, len(t.inboundUsers))
+	for k, v := range t.inboundUsers {
+		snap[k] = v
+	}
+	t.inboundUsersSnap.Store(&snap)
 	return previous, hadPrevious
+}
+
+func (t *SessionTracker) letInFast(inbound, user string) bool {
+	if user == "" {
+		return true
+	}
+	snap := t.inboundUsersSnap.Load()
+	if snap == nil {
+		return true
+	}
+	users, listed := (*snap)[inbound]
+	if !listed {
+		return true
+	}
+	_, letIn := users[user]
+	return letIn
 }
 
 // letInLocked reports whether a session may be entered: its user, if it has

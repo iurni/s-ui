@@ -125,13 +125,14 @@ func (m *EndpointManager) Create(ctx context.Context, router adapter.Router, log
 		}
 	}
 	m.access.Lock()
-	defer m.access.Unlock()
 	if _, loaded = m.endpointByTag[tag]; loaded {
+		m.access.Unlock()
 		return E.Append(E.New("duplicate endpoint tag: ", tag), m.scopes.close(endpoint), func(err error) error {
 			return E.Cause(err, "close ", endpointName(endpoint))
 		})
 	}
 	m.endpoints = append(slices.Clone(m.endpoints), endpoint)
 	m.endpointByTag[tag] = endpoint
+	m.access.Unlock()
 	return nil
 }

@@ -345,3 +345,34 @@ func TestAPIv2TokenIsCheckedAgainAfterTheBody(t *testing.T) {
 		})
 	}
 }
+
+func TestAPIv2ResetCalibration(t *testing.T) {
+	srv, validToken := apiv2TestServer(t)
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/apiv2/resetCalibration", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Token", validToken)
+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /apiv2/resetCalibration: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var body Msg
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if !body.Success {
+		t.Fatalf("POST /apiv2/resetCalibration failed: %+v", body)
+	}
+	cal, ok := body.Obj.(map[string]interface{})
+	if !ok || cal["billingMode"] == nil || cal["rawProxy"] != float64(0) || cal["billedUser"] != float64(0) {
+		t.Fatalf("unexpected calibration payload: %+v", body.Obj)
+	}
+}

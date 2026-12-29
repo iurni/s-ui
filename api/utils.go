@@ -3,9 +3,9 @@ package api
 import (
 	"net"
 	"net/http"
-	"strings"
 
 	"github.com/alireza0/s-ui/logger"
+	"github.com/alireza0/s-ui/util"
 
 	"github.com/gin-gonic/gin"
 )
@@ -31,13 +31,10 @@ func getRemoteIp(c *gin.Context) string {
 
 func getHostname(c *gin.Context) string {
 	host := c.Request.Host
-	if strings.Contains(host, ":") {
-		host, _, _ = net.SplitHostPort(c.Request.Host)
-		if strings.Contains(host, ":") {
-			host = "[" + host + "]"
-		}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
-	return host
+	return util.HostForURI(host)
 }
 
 func jsonMsg(c *gin.Context, msg string, err error) {
@@ -91,6 +88,7 @@ func checkLogin(c *gin.Context) {
 		return
 	}
 	if userName != "" {
+		c.Set(loginUserKey, userName)
 		c.Next()
 		return
 	}

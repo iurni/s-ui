@@ -1,11 +1,11 @@
 package sub
 
 import (
-	"encoding/json"
 	"regexp"
+	"slices"
 	"strings"
 
-	"github.com/alireza0/s-ui/database/model"
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util"
@@ -64,6 +64,24 @@ const ProxyGroups = `- name: Proxy
   tolerance: 50
 `
 
+func defaultClashProxyGroups() []map[string]interface{} {
+	return []map[string]interface{}{
+		{
+			"name":    "Proxy",
+			"type":    "select",
+			"proxies": []string{},
+		},
+		{
+			"name":      "Auto",
+			"type":      "url-test",
+			"proxies":   []string{},
+			"url":       "http://www.gstatic.com/generate_204",
+			"interval":  300,
+			"tolerance": 50,
+		},
+	}
+}
+
 // asBool reads a JSON bool without asserting. sing-box options reach here as
 // map[string]interface{} straight from the database, where a key can be absent,
 // null, or a string from an older schema -- and a bare assertion on any of
@@ -87,103 +105,58 @@ func scalar(v interface{}) interface{} {
 }
 
 func (s *ClashService) GetClash(subId string) (*string, []string, error) {
-
 	client, inDatas, err := s.getData(subId)
 	if err != nil {
 		return nil, nil, err
 	}
-	restorePinnedCertificates(inDatas)
+	snap := loadSubSettings(database.GetDB())
 
-	outbounds, outTags, err := s.getOutbounds(client.Config, inDatas, nodeRemark(&s.SettingService, client))
+	outbounds, outTags, err := s.getOutboundsWithOpts(client.Config, inDatas, remarkFromSnap(snap, client), true)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	basicConfig, err := s.getClashConfig()
-	if err != nil || len(basicConfig) == 0 {
-		basicConfig = basicClashConfig
+	tmpl := snap.clashTmpl
+	if tmpl == nil {
+		tmpl = defaultParsedClashTemplate
 	}
 
 	extOutbounds, extTags := s.LinkService.GetExternalOutboundsForClash(&client.Links)
-	renameTakenTags(extOutbounds, extTags, append(clashTakenNames(basicConfig), *outTags...))
+	renameTakenTags(extOutbounds, extTags, slices.Concat(tmpl.takenNames, *outTags))
 	*outbounds = append(*outbounds, extOutbounds...)
 	*outTags = append(*outTags, extTags...)
 
-	resultStr, err := s.ConvertToClashMeta(outbounds, basicConfig)
+	resultStr, err := s.convertToClashMeta(outbounds, tmpl, snap)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	updateInterval, _ := s.SettingService.GetSubUpdates()
-	headers := util.GetHeaders(client, updateInterval)
+	headers := util.GetHeaders(client, snap.updates)
 
 	return &resultStr, headers, nil
 }
 
-// restorePinnedCertificates puts the server certificate back into the out_json
-// of every pinned inbound. addTls omits it there because sing-box rejects a
-// certificate alongside certificate_public_key_sha256, yet Clash's fingerprint
-// hashes the whole certificate, not its public key, and so needs the
-// certificate -- read from the server half, like prepareTls does for links.
-// Lacking it, a self-signed inbound was served with skip-cert-verify and no
-// pin. Only this request's copies change; nothing is written to the database.
-func restorePinnedCertificates(inbounds []*model.Inbound) {
-	for _, inbound := range inbounds {
-		if inbound.Tls == nil {
-			continue
-		}
-		var outJson, tlsServer map[string]interface{}
-		if json.Unmarshal(inbound.OutJson, &outJson) != nil || json.Unmarshal(inbound.Tls.Server, &tlsServer) != nil {
-			continue
-		}
-		tls, _ := outJson["tls"].(map[string]interface{})
-		if tls["certificate_public_key_sha256"] == nil {
-			continue
-		}
-		certPEM := util.CertPEMFromTLS(tlsServer)
-		if certPEM == "" {
-			continue
-		}
-		tls["certificate"] = certPEM
-		if restored, err := json.Marshal(outJson); err == nil {
-			inbound.OutJson = restored
-		}
-	}
-}
-
-// clashTakenNames returns the names that exist in a Clash profile before the
-// nodes are put in: the policies Mihomo has built in, the default groups, and
-// whatever proxies and groups the template defines. Mihomo keeps proxies and
-// groups in a single namespace, so both count.
-func clashTakenNames(basicConfig string) []string {
-	names := []string{"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "Proxy", "Auto"}
-	var template map[string]interface{}
-	if err := yaml.Unmarshal([]byte(basicConfig), &template); err != nil {
-		return names
-	}
-	for _, key := range []string{"proxies", "proxy-groups"} {
-		for _, item := range proxyGroupList(template[key]) {
-			if name, ok := item["name"].(string); ok {
-				names = append(names, name)
-			}
-		}
-	}
-	return names
-}
-
-func (s *ClashService) getClashConfig() (string, error) {
-	subClashExt, err := s.SettingService.GetSubClashExt()
-	if err != nil {
-		return "", err
-	}
-
-	return subClashExt, nil
-}
-
 func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, basicConfig string) (string, error) {
+	snap := loadSubSettings(database.GetDB())
+	var tmpl *parsedClashTemplate
+	if basicConfig == basicClashConfig {
+		tmpl = defaultParsedClashTemplate
+	} else if snap.clashTmpl != nil && snap.clashTmpl.raw == basicConfig {
+		tmpl = snap.clashTmpl
+	} else {
+		tmpl = parseClashTemplate(basicConfig)
+	}
+	return s.convertToClashMeta(outbounds, tmpl, snap)
+}
+
+func (s *ClashService) convertToClashMeta(outbounds *[]map[string]interface{}, tmpl *parsedClashTemplate, snap *subSettingsSnapshot) (string, error) {
+	if tmpl.err != nil {
+		logger.Error(tmpl.err.Error())
+		return "", tmpl.err
+	}
 	var proxies []interface{}
 	proxyTags := make([]string, 0)
-	defaultUdp, _ := s.SettingService.GetSubClashUdp()
+	defaultUdp := snap.clashUdp
 	for _, obMap := range *outbounds {
 
 		t, _ := obMap["type"].(string)
@@ -570,25 +543,24 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 		}
 
 		proxies = append(proxies, proxy)
-		proxyTags = append(proxyTags, obMap["tag"].(string))
+		tag, _ := obMap["tag"].(string)
+		proxyTags = append(proxyTags, tag)
 	}
 
-	// Merge proxies and proxy groups if exist
-	var output map[string]interface{}
-	err := yaml.Unmarshal([]byte(basicConfig), &output)
-	if err != nil {
-		logger.Error(err.Error())
-	}
+	// Merge proxies and proxy groups from the pre-parsed template without
+	// mutating any shared cached maps or slices.
+	output := cloneClashTemplateBase(tmpl)
 
 	if p, ok := output["proxies"].([]interface{}); ok {
-		output["proxies"] = append(p, proxies...)
+		merged := make([]interface{}, 0, len(p)+len(proxies))
+		merged = append(merged, p...)
+		merged = append(merged, proxies...)
+		output["proxies"] = merged
 	} else {
 		output["proxies"] = proxies
 	}
 
-	noDefGrp, _ := s.SettingService.GetSubClashNoDefGrp()
-	sprtAll, _ := s.SettingService.GetSubClashSprtAll()
-	if err := buildProxyGroups(output, proxyTags, noDefGrp, sprtAll); err != nil {
+	if err := buildProxyGroups(output, proxyTags, snap.clashNoDefGrp, snap.clashSprtAll, tmpl.filters); err != nil {
 		return "", err
 	}
 
@@ -599,17 +571,14 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 	return string(result), nil
 }
 
-func buildProxyGroups(output map[string]interface{}, proxyTags []string, noDefGrp bool, sprtAll bool) error {
+func buildProxyGroups(output map[string]interface{}, proxyTags []string, noDefGrp bool, sprtAll bool, filters map[string]*regexp.Regexp) error {
 	customGroups := proxyGroupList(output["proxy-groups"])
 	proxyGroups := mergeProxyGroups(nil, customGroups)
 
 	if !noDefGrp {
-		var defaultGroups []map[string]interface{}
-		if err := yaml.Unmarshal([]byte(ProxyGroups), &defaultGroups); err != nil {
-			return err
-		}
+		defaultGroups := defaultClashProxyGroups()
 		defaultGroups[1]["proxies"] = proxyTags
-		defaultGroups[0]["proxies"] = append([]string{defaultGroups[1]["name"].(string)}, proxyTags...)
+		defaultGroups[0]["proxies"] = append([]string{"Auto"}, proxyTags...)
 		// Don't inject a duplicate "Auto" if the user already defines one.
 		if hasGroupNamed(customGroups, "Auto") {
 			defaultGroups = defaultGroups[:1]
@@ -620,7 +589,7 @@ func buildProxyGroups(output map[string]interface{}, proxyTags []string, noDefGr
 
 	known := clashKnownNames(output["proxies"], proxyGroups)
 	if len(proxyGroups) > 0 || !noDefGrp {
-		resolveProxyGroupTags(proxyGroups, proxyTags, sprtAll, known)
+		resolveProxyGroupTags(proxyGroups, proxyTags, sprtAll, known, filters)
 		output["proxy-groups"] = proxyGroups
 	}
 	dropRulesWithUnknownTarget(output, known)
@@ -779,14 +748,14 @@ func mergeProxyGroup(dst, src map[string]interface{}) {
 // the client's profile does not define are dropped, and a group left with
 // nothing to choose from gets the client's own proxies, so the rules pointing
 // at it still proxy the traffic -- through the servers this client may use.
-func resolveProxyGroupTags(groups []map[string]interface{}, proxyTags []string, sprtAll bool, known map[string]bool) {
+func resolveProxyGroupTags(groups []map[string]interface{}, proxyTags []string, sprtAll bool, known map[string]bool, filters map[string]*regexp.Regexp) {
 	for _, group := range groups {
 		proxies := proxyNames(group["proxies"])
 		if sprtAll {
 			proxies = expandAllProxyTag(proxies, proxyTags)
 		}
 		if filter, _ := group["filter"].(string); filter != "" {
-			proxies = appendProxyNames(proxies, filteredProxyTags(proxyTags, filter))
+			proxies = appendProxyNames(proxies, filteredProxyTags(proxyTags, filter, filters))
 		}
 		kept := proxies[:0]
 		for _, name := range proxies {
@@ -827,11 +796,23 @@ func expandAllProxyTag(proxies []string, proxyTags []string) []string {
 	return appendProxyNames(nil, names)
 }
 
-func filteredProxyTags(proxyTags []string, filter string) []string {
-	re, err := regexp.Compile(filter)
-	if err != nil {
-		logger.Warning("sub: invalid Clash proxy-group filter:", err)
-		return nil
+func filteredProxyTags(proxyTags []string, filter string, cache map[string]*regexp.Regexp) []string {
+	var re *regexp.Regexp
+	if cache != nil {
+		if cached, ok := cache[filter]; ok {
+			if cached == nil {
+				return nil
+			}
+			re = cached
+		}
+	}
+	if re == nil {
+		var err error
+		re, err = regexp.Compile(filter)
+		if err != nil {
+			logger.Warning("sub: invalid Clash proxy-group filter:", err)
+			return nil
+		}
 	}
 	var result []string
 	for _, tag := range proxyTags {

@@ -61,6 +61,7 @@ type Box struct {
 	sessionTracker    *SessionTracker
 	ntpService        *ntp.Service
 	scope             *adapter.Scope
+	cancel            context.CancelCauseFunc
 }
 
 type Options struct {
@@ -238,6 +239,7 @@ func NewBox(options Options) (*Box, error) {
 	built := false
 	defer func() {
 		if !built {
+			routing.closeActive()
 			releaseEndpoints(ctx, endpointManager, logFactory.Logger())
 		}
 	}()
@@ -688,7 +690,13 @@ func (s *Box) finishStart() error {
 }
 
 func (s *Box) Close() error {
+	if s.cancel != nil {
+		s.cancel(nil)
+	}
 	err := s.scope.Close()
+	if s.routing != nil {
+		s.routing.closeActive()
+	}
 	// Inbounds removed while the core ran are no longer in the scope, but
 	// may still serve connections they had accepted.
 	s.sessionTracker.closeRetired()

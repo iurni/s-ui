@@ -224,9 +224,10 @@ func getExternalSub(url string, forClash bool) ([]map[string]interface{}, error)
 	}
 
 	// if the data is a JSON object
-	if strings.HasPrefix(data, "{") && strings.HasSuffix(data, "}") {
+	trimmed := strings.TrimSpace(data)
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
 		var jsonData map[string]interface{}
-		err = json.Unmarshal([]byte(data), &jsonData)
+		err = json.Unmarshal([]byte(trimmed), &jsonData)
 		if err != nil {
 			logger.Warning("sub: Error unmarshalling JSON:", err)
 			return nil, err

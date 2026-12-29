@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -12,6 +11,8 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util"
+
+	"gorm.io/gorm"
 )
 
 type SubService struct {
@@ -29,51 +30,58 @@ func (s *SubService) getSubs(subId string, transform func([]string) []string) (*
 		return nil, nil, err
 	}
 
+	db := database.GetDB()
+	snap := loadSubSettings(db)
+
 	clientInfo := ""
-	subShowInfo, _ := s.SettingService.GetSubShowInfo()
-	if subShowInfo {
+	if snap.showInfo {
 		clientInfo = s.getClientInfo(client)
 	}
 
-	links, err := dropDisabledLinks(client.Links)
+	links, err := parseEnabledLinks(db, client.Links)
 	if err != nil {
 		return nil, nil, err
 	}
-	linksArray := s.LinkService.GetLinks(&links, "all", clientInfo)
+	linksArray := s.LinkService.getLinks(links, "all", clientInfo)
 	if transform != nil {
 		linksArray = transform(linksArray)
 	}
 	result := strings.Join(linksArray, "\n")
 
-	headers := s.getClientHeaders(client)
+	headers := util.GetHeaders(client, snap.updates)
 
-	subEncode, _ := s.SettingService.GetSubEncode()
-	if subEncode {
+	if snap.encode {
 		result = base64.StdEncoding.EncodeToString([]byte(result))
 	}
 
 	return &result, headers, nil
 }
 
-// dropDisabledLinks removes the local links of disabled inbounds. They stay
-// stored on the client so that enabling the inbound again brings them back.
-func dropDisabledLinks(raw json.RawMessage) (json.RawMessage, error) {
-	var disabled []string
-	err := database.GetDB().Model(model.Inbound{}).Where("enable = ?", false).Pluck("tag", &disabled).Error
-	if err != nil || len(disabled) == 0 {
-		return raw, err
+// parseEnabledLinks decodes client.Links once and removes local links of
+// disabled inbounds. They stay stored on the client so that enabling the
+// inbound again brings them back.
+func parseEnabledLinks(db *gorm.DB, raw json.RawMessage) ([]Link, error) {
+	disabled, err := loadDisabledInbounds(db)
+	if err != nil {
+		return nil, err
 	}
 	var links []Link
-	if json.Unmarshal(raw, &links) != nil {
-		return raw, nil
+	if err := json.Unmarshal(raw, &links); err != nil {
+		return nil, nil
+	}
+	if len(disabled) == 0 {
+		return links, nil
 	}
 	kept := links[:0]
 	for _, link := range links {
-		if link.Type != "local" || !slices.Contains(disabled, link.Remark) {
-			kept = append(kept, link)
+		if link.Type == "local" {
+			if _, off := disabled[link.Remark]; off {
+				continue
+			}
 		}
+		kept = append(kept, link)
 	}
-	return json.Marshal(kept)
+	return kept, nil
 }
 
 func (j *SubService) getClientBySubId(subId string) (*model.Client, error) {
@@ -87,8 +95,8 @@ func (j *SubService) getClientBySubId(subId string) (*model.Client, error) {
 }
 
 func (s *SubService) getClientHeaders(client *model.Client) []string {
-	updateInterval, _ := s.SettingService.GetSubUpdates()
-	return util.GetHeaders(client, updateInterval)
+	snap := loadSubSettings(database.GetDB())
+	return util.GetHeaders(client, snap.updates)
 }
 
 func (s *SubService) getClientInfo(c *model.Client) string {

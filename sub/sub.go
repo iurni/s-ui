@@ -40,16 +40,19 @@ func NewServer() *Server {
 }
 
 func (s *Server) initRouter() (http.Handler, error) {
+	var engine *gin.Engine
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
+		engine = gin.Default()
 	} else {
 		gin.DefaultWriter = io.Discard
 		gin.DefaultErrorWriter = io.Discard
 		gin.SetMode(gin.ReleaseMode)
+		engine = gin.New()
+		engine.Use(gin.Recovery())
 	}
-
-	engine := gin.Default()
-	engine.Use(middleware.BufferResponse, gzip.Gzip(gzip.DefaultCompression))
+	_ = engine.SetTrustedProxies(nil)
+	engine.Use(middleware.BufferResponse, gzip.Gzip(gzip.DefaultCompression, gzip.WithMinLength(1024)))
 
 	customHeadersStr, err := s.SettingService.GetSubCustomHeaders()
 	if err != nil {
@@ -177,6 +180,7 @@ func (s *Server) Start() (err error) {
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	go func() {

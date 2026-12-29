@@ -76,6 +76,10 @@ func NewConfigService(core *core.Core) *ConfigService {
 	return &ConfigService{}
 }
 
+func (s *ConfigService) IsCoreRunning() bool {
+	return corePtr != nil && corePtr.IsRunning()
+}
+
 // GetConfig builds the whole sing-box config: the stored base config with the
 // objects the tables hold put in.
 func (s *ConfigService) GetConfig() (*[]byte, error) {
@@ -255,6 +259,9 @@ func (s *ConfigService) StartCore() error {
 // bypassCooldown is set for operator actions, so a recent failure cannot make
 // a button press silently do nothing.
 func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
+	if shuttingDown.Load() {
+		return nil
+	}
 	// Re-checked under the lock: maintenance can be switched on while this
 	// goroutine was waiting.
 	if s.inMaintenance() {
@@ -272,6 +279,9 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	takeMissedUsers() // covered by the GetConfig that follows
 	rawConfig, err := s.GetConfig()
 	if err != nil {
+		failMu.Lock()
+		lastStartFailTime = time.Now()
+		failMu.Unlock()
 		return err
 	}
 	if err = s.startWithUsers(*rawConfig); err != nil {
@@ -334,20 +344,63 @@ func (s *ConfigService) RestartCore() error {
 // restartPending is set while a restartWithStored waits for its turn.
 var restartPending atomic.Bool
 
+// shuttingDown is set during APP.Stop to prevent detached restarts/reloads or
+// late watchdog ticks from resurrecting the core after StopCore.
+var shuttingDown atomic.Bool
+
+// BeginShutdown stops new core starts and aborts queued detached restarts.
+func BeginShutdown() {
+	shuttingDown.Store(true)
+}
+
+// EndShutdown re-enables core starts (called at APP.Start so RestartApp works).
+func EndShutdown() {
+	shuttingDown.Store(false)
+}
+
+// WaitDetached waits up to timeout (<= 0 waits indefinitely) for detached
+// save-triggered goroutines to exit.
+func WaitDetached(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		detached.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 // detached counts the restarts and reloads that outlive the save they follow,
-// so that a test can wait for them before the next one swaps the database.
+// so that a test or shutdown can wait for them before the database is swapped.
 var detached sync.WaitGroup
 
 // restartWithStored restarts the core with the config a save has just stored.
 // It waits for a start or stop that is under way, so it is not for a caller
 // that somebody waits on.
 func (s *ConfigService) restartWithStored() error {
+	if shuttingDown.Load() {
+		return nil
+	}
 	if !restartPending.CompareAndSwap(false, true) {
 		// The one that waits reads the config when its turn comes, this save
 		// included.
 		return nil
 	}
 	for !lifecycleMu.TryLock() {
+		if shuttingDown.Load() {
+			restartPending.Store(false)
+			return nil
+		}
 		// Whatever is starting was given a config older than the one just
 		// saved, and may be stuck on a server this save took out. It is
 		// cancelled until it gives up: a start that is still building its
@@ -358,7 +411,7 @@ func (s *ConfigService) restartWithStored() error {
 	defer lifecycleMu.Unlock()
 	restartPending.Store(false)
 
-	if s.inMaintenance() {
+	if shuttingDown.Load() || s.inMaintenance() {
 		// The config is saved either way; it takes effect when the core is
 		// started again.
 		return nil
@@ -370,17 +423,13 @@ func (s *ConfigService) restartWithStored() error {
 			return err
 		}
 	}
-	takeMissedUsers() // covered by the GetConfig that follows
-	rawConfig, err := s.GetConfig()
-	if err != nil {
-		logger.Error("restart sing-box err (get config):", err.Error())
-		return err
-	}
-	if err := s.startWithUsers(*rawConfig); err != nil {
+	if err := s.startCoreLocked(true); err != nil {
 		logger.Error("restart sing-box err (start):", err.Error())
 		return err
 	}
-	logger.Info("sing-box restarted with new config")
+	if corePtr.IsRunning() {
+		logger.Info("sing-box restarted with new config")
+	}
 	return nil
 }
 
@@ -533,9 +582,19 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		// The push in the transaction reached no core, or one replaced since,
 		// and a core that was starting may have loaded the pre-commit users.
 		if len(inboundIds) > 0 && (box == nil || box != corePtr.GetInstance()) {
-			if uErr := s.InboundService.SyncInboundsUsers(inboundIds); uErr != nil {
+			if uErr := s.InboundService.SyncInboundsUsersWithRetry(inboundIds); uErr != nil {
 				logger.Error("unable to update inbound users: ", uErr)
 			}
+		}
+		if shuttingDown.Load() {
+			return
+		}
+		// Non-client/non-settings objects push directly to the running box
+		// inside the transaction. If no box existed then (or was replaced by an
+		// in-flight start loaded from pre-commit DB state), schedule a restart
+		// so the newly committed change is never silently dropped.
+		if obj != "clients" && obj != "settings" && box != corePtr.GetInstance() && corePtr.IsRunning() {
+			restart = true
 		}
 		if restart || reload && corePtr.IsRunning() {
 			// Detached: a restart takes seconds and this is an HTTP handler.
@@ -554,9 +613,38 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			})
 			return
 		}
-		// Try to start core if it is not running
+		// Try to start core asynchronously if it is not running, so Save HTTP
+		// handlers never block on slow core startup or remote downloads.
+		// If a start is already in flight (or finishes right before TryLock)
+		// with pre-save state, restart with the newly committed config.
 		if !corePtr.IsRunning() {
-			s.StartCore()
+			needRestartIfStarted := obj != "clients" && obj != "settings"
+			detached.Go(func() {
+				defer func() {
+					if r := recover(); r != nil {
+						logger.Error("panic while starting core after save: ", r)
+					}
+				}()
+				if lifecycleMu.TryLock() {
+					defer lifecycleMu.Unlock()
+					if corePtr.IsRunning() {
+						if !needRestartIfStarted || shuttingDown.Load() || s.inMaintenance() {
+							return
+						}
+						if err := s.stopCoreLocked(); err != nil {
+							logger.Error("restart sing-box err (stop):", err.Error())
+							return
+						}
+						if err := s.startCoreLocked(true); err != nil {
+							logger.Error("restart sing-box err (start):", err.Error())
+						}
+						return
+					}
+					_ = s.startCoreLocked(false)
+					return
+				}
+				_ = s.restartWithStored()
+			})
 		}
 	}()
 
@@ -870,10 +958,13 @@ func replaceTagged(rawConfig []byte, list string, tag string, item []byte) ([]by
 // reloadWithStored has the running core build its routing again from what is
 // stored.
 func (s *ConfigService) reloadWithStored() {
+	if shuttingDown.Load() {
+		return
+	}
 	err := func() error {
 		routingMu.Lock()
 		defer routingMu.Unlock()
-		if !corePtr.IsRunning() {
+		if shuttingDown.Load() || !corePtr.IsRunning() {
 			return nil
 		}
 		db := database.GetDB()
@@ -896,7 +987,7 @@ func (s *ConfigService) reloadWithStored() {
 		}
 		return nil
 	}()
-	if errors.Is(err, core.ErrRestartNeeded) {
+	if errors.Is(err, core.ErrRestartNeeded) && !shuttingDown.Load() {
 		err = s.restartWithStored()
 	}
 	if err != nil {

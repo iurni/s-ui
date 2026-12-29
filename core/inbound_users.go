@@ -4,14 +4,17 @@ import (
 	suiAnytls "github.com/alireza0/s-ui/core/protocol/anytls"
 	suiHysteria "github.com/alireza0/s-ui/core/protocol/hysteria"
 	suiHysteria2 "github.com/alireza0/s-ui/core/protocol/hysteria2"
+	suiMieru "github.com/alireza0/s-ui/core/protocol/mieru"
 	suiShadowsocks "github.com/alireza0/s-ui/core/protocol/shadowsocks"
 	suiSnell "github.com/alireza0/s-ui/core/protocol/snell"
 	suiTrojan "github.com/alireza0/s-ui/core/protocol/trojan"
+	suiTsubasa "github.com/alireza0/s-ui/core/protocol/tsubasa"
 	suiTuic "github.com/alireza0/s-ui/core/protocol/tuic"
 	suiVless "github.com/alireza0/s-ui/core/protocol/vless"
 	suiVmess "github.com/alireza0/s-ui/core/protocol/vmess"
 
 	"github.com/alireza0/s-ui/core/usersession"
+	"github.com/alireza0/s-ui/util/common"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
@@ -22,11 +25,18 @@ func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return box.UpdateInboundUsers(config)
+}
+
+func (b *Box) UpdateInboundUsers(config []byte) (bool, error) {
+	if b == nil {
+		return false, common.NewError("sing-box is not running")
+	}
 	var inboundConfig option.Inbound
-	if err = inboundConfig.UnmarshalJSONContext(box.scope.Context(), config); err != nil {
+	if err := inboundConfig.UnmarshalJSONContext(b.scope.Context(), config); err != nil {
 		return false, err
 	}
-	inb, found := box.inbound.Get(inboundConfig.Tag)
+	inb, found := b.inbound.Get(inboundConfig.Tag)
 	if !found {
 		return false, nil
 	}
@@ -34,10 +44,10 @@ func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
 	// connection that arrives in between authenticated with a credential that
 	// is still valid, and is turned away all the same.
 	names, listed := inboundUserNames(inboundConfig.Options)
-	previous, hadPrevious := box.sessionTracker.setInboundUsers(inboundConfig.Tag, names, listed)
-	handled, err := updateInboundUsers(box, inb, &inboundConfig)
+	previous, hadPrevious := b.sessionTracker.setInboundUsers(inboundConfig.Tag, names, listed)
+	handled, err := updateInboundUsers(b, inb, &inboundConfig)
 	if !handled || err != nil {
-		box.sessionTracker.setInboundUsers(inboundConfig.Tag, previous, hadPrevious)
+		b.sessionTracker.setInboundUsers(inboundConfig.Tag, previous, hadPrevious)
 	}
 	return handled, err
 }
@@ -98,6 +108,23 @@ func updateInboundUsers(box *Box, inb adapter.Inbound, inboundConfig *option.Inb
 		if in, ok := inb.(*suiShadowsocks.MultiInbound); ok {
 			return updated(in.SetUsers(options.Users))
 		}
+	case *option.TsubasaInboundOptions:
+		if len(options.Users) == 0 && options.Password == "" {
+			return false, nil
+		}
+		if in, ok := inb.(*suiTsubasa.Inbound); ok {
+			if len(options.Users) == 0 && !in.HasSharedPassword() {
+				return false, nil
+			}
+			return updated(in.UpdateUsers(options.Users))
+		}
+	case *option.MieruInboundOptions:
+		if len(options.Users) == 0 {
+			return false, nil
+		}
+		if in, ok := inb.(*suiMieru.Inbound); ok {
+			return updated(in.UpdateUsers(options.Users))
+		}
 	}
 	return false, nil
 }
@@ -111,7 +138,14 @@ func (c *Core) CloseInboundUserSessions(tag string, keep map[string]struct{}) in
 	if err != nil {
 		return 0
 	}
-	inb, found := box.inbound.Get(tag)
+	return box.CloseInboundUserSessions(tag, keep)
+}
+
+func (b *Box) CloseInboundUserSessions(tag string, keep map[string]struct{}) int {
+	if b == nil {
+		return 0
+	}
+	inb, found := b.inbound.Get(tag)
 	if !found {
 		return 0
 	}

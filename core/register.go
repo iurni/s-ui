@@ -5,12 +5,14 @@ import (
 	suiHttp "github.com/alireza0/s-ui/core/protocol/http"
 	suiHysteria "github.com/alireza0/s-ui/core/protocol/hysteria"
 	suiHysteria2 "github.com/alireza0/s-ui/core/protocol/hysteria2"
+	suiMieru "github.com/alireza0/s-ui/core/protocol/mieru"
 	suiMixed "github.com/alireza0/s-ui/core/protocol/mixed"
 	suiNaive "github.com/alireza0/s-ui/core/protocol/naive"
 	suiShadowsocks "github.com/alireza0/s-ui/core/protocol/shadowsocks"
 	suiSnell "github.com/alireza0/s-ui/core/protocol/snell"
 	suiSocks "github.com/alireza0/s-ui/core/protocol/socks"
 	suiTrojan "github.com/alireza0/s-ui/core/protocol/trojan"
+	suiTsubasa "github.com/alireza0/s-ui/core/protocol/tsubasa"
 	suiTuic "github.com/alireza0/s-ui/core/protocol/tuic"
 	suiVless "github.com/alireza0/s-ui/core/protocol/vless"
 	suiVmess "github.com/alireza0/s-ui/core/protocol/vmess"
@@ -83,8 +85,8 @@ func InboundRegistry() *inbound.Registry {
 	suiHysteria.RegisterInbound(registry)
 	suiTuic.RegisterInbound(registry)
 	suiHysteria2.RegisterInbound(registry)
-	mieru.RegisterInbound(registry)
-	tsubasa.RegisterInbound(registry)
+	suiMieru.RegisterInbound(registry)
+	suiTsubasa.RegisterInbound(registry)
 
 	registerCloudflaredInbound(registry)
 

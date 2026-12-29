@@ -667,13 +667,24 @@ func mieruLink(
 	mtu, _ := inbound["mtu"].(float64)
 
 	var listenPorts []string
-	if rawPorts, ok := inbound["listen_ports"].([]interface{}); ok {
+	switch rawPorts := inbound["listen_ports"].(type) {
+	case string:
+		if s := strings.TrimSpace(rawPorts); s != "" {
+			listenPorts = append(listenPorts, s)
+		}
+	case []interface{}:
 		for _, v := range rawPorts {
 			if s, ok := v.(string); ok {
 				s = strings.TrimSpace(s)
 				if s != "" {
 					listenPorts = append(listenPorts, s)
 				}
+			}
+		}
+	case []string:
+		for _, s := range rawPorts {
+			if s = strings.TrimSpace(s); s != "" {
+				listenPorts = append(listenPorts, s)
 			}
 		}
 	}

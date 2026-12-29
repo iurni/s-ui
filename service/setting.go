@@ -11,12 +11,14 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
+	"github.com/alireza0/s-ui/util"
 	"github.com/alireza0/s-ui/util/common"
 
 	"github.com/robfig/cron/v3"
@@ -176,7 +178,11 @@ func (s *SettingService) ensureConfig() error {
 
 func (s *SettingService) ResetSettings() error {
 	db := database.GetDB()
-	return db.Where("key <> ?", "version").Delete(model.Setting{}).Error
+	if err := db.Where("key <> ?", "version").Delete(model.Setting{}).Error; err != nil {
+		return err
+	}
+	MarkUpdated()
+	return nil
 }
 
 func (s *SettingService) getSetting(key string) (*model.Setting, error) {
@@ -508,8 +514,9 @@ func (s *SettingService) GetFinalSubURI(host string) (string, error) {
 	if (*allSetting)["subDomain"] != "" {
 		host = (*allSetting)["subDomain"]
 	}
+	host = util.HostForURI(host)
 	port := ":" + (*allSetting)["subPort"]
-	if (port == "80" && protocol == "http") || (port == "443" && protocol == "https") {
+	if (port == ":80" && protocol == "http") || (port == ":443" && protocol == "https") {
 		port = ""
 	}
 	return protocol + "://" + host + port + (*allSetting)["subPath"], nil
@@ -745,15 +752,53 @@ func (s *SettingService) GetSubClashUdp() (bool, error) {
 	return s.getBool("subClashUdp")
 }
 
+type maintenanceSnapshot struct {
+	db        *gorm.DB
+	updateGen uint64
+	maintGen  uint64
+	enabled   bool
+}
+
+var (
+	maintGen   atomic.Uint64
+	maintCache atomic.Pointer[maintenanceSnapshot]
+)
+
 // GetMaintenance reports whether the operator has taken the core out of
 // service. It is stored rather than held in memory so a reboot in the middle of
 // maintenance does not quietly put users back online.
 func (s *SettingService) GetMaintenance() (bool, error) {
-	return s.getBool("maintenance")
+	db := database.GetDB()
+	uGen := UpdateGeneration()
+	mGen := maintGen.Load()
+	if snap := maintCache.Load(); snap != nil && snap.db == db && snap.updateGen == uGen && snap.maintGen == mGen {
+		return snap.enabled, nil
+	}
+	enabled, err := s.getBool("maintenance")
+	if err != nil {
+		return false, err
+	}
+	maintCache.Store(&maintenanceSnapshot{
+		db:        db,
+		updateGen: uGen,
+		maintGen:  mGen,
+		enabled:   enabled,
+	})
+	return enabled, nil
 }
 
 func (s *SettingService) SetMaintenance(enabled bool) error {
-	return s.setString("maintenance", strconv.FormatBool(enabled))
+	if err := s.setString("maintenance", strconv.FormatBool(enabled)); err != nil {
+		return err
+	}
+	mGen := maintGen.Add(1)
+	maintCache.Store(&maintenanceSnapshot{
+		db:        database.GetDB(),
+		updateGen: UpdateGeneration(),
+		maintGen:  mGen,
+		enabled:   enabled,
+	})
+	return nil
 }
 
 func (s *SettingService) fileExists(path string) error {

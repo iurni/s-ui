@@ -99,13 +99,14 @@ func (m *InboundManager) Create(ctx context.Context, router adapter.Router, logg
 		}
 	}
 	m.access.Lock()
-	defer m.access.Unlock()
 	if _, loaded = m.inboundByTag[tag]; loaded {
+		m.access.Unlock()
 		return E.Append(E.New("duplicate inbound tag: ", tag), m.scopes.close(inbound), func(err error) error {
 			return E.Cause(err, "close ", inboundName(inbound))
 		})
 	}
 	m.inbounds = append(slices.Clone(m.inbounds), inbound)
 	m.inboundByTag[tag] = inbound
+	m.access.Unlock()
 	return nil
 }

@@ -99,10 +99,10 @@ Manage the service with OpenRC: `rc-service s-ui start|stop|restart` and `rc-upd
 
 ## Install legacy Version
 
-**Step 1:** To install your desired version, add the version to the end of the installation command. e.g., ver `v1.7.3`:
+**Step 1:** To install your desired version, add the version to the end of the installation command. e.g., ver `v1.7.4`:
 
 ```sh
-VERSION=v1.7.3 && bash <(curl -Ls https://raw.githubusercontent.com/iurni/s-ui/$VERSION/install.sh) $VERSION
+VERSION=v1.7.4 && bash <(curl -Ls https://raw.githubusercontent.com/iurni/s-ui/$VERSION/install.sh) $VERSION
 ```
 
 ## Manual installation

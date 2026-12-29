@@ -73,7 +73,7 @@ func (s *ResetTrafficJob) Run() {
 	// job does, rather than by restarting the core: a restart left every QUIC
 	// client timing out on its dead session for ~30s (#1278).
 	if len(inboundIds) > 0 {
-		if err = s.InboundService.SyncInboundsUsers(inboundIds); err != nil {
+		if err = s.InboundService.SyncInboundsUsersWithRetry(inboundIds); err != nil {
 			logger.Error("ResetTrafficJob: unable to update inbound users: ", err)
 		}
 	}

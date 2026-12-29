@@ -149,3 +149,29 @@ func rawStrings(raws []json.RawMessage) []string {
 	}
 	return out
 }
+
+func TestNewInboundIgnoresPresetID(t *testing.T) {
+	s := enableTestService(t)
+	saveInbound(t, s, "new", `{"type":"mixed","tag":"orig-in","listen":"::","listen_port":11101}`)
+
+	var orig model.Inbound
+	if err := database.GetDB().Where("tag = ?", "orig-in").First(&orig).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Posting "new" with the existing inbound's id must insert a new row, leaving orig-in intact.
+	saveInbound(t, s, "new", `{"id":`+itoa(orig.Id)+`,"type":"mixed","tag":"cloned-in","listen":"::","listen_port":11102}`)
+
+	var gotOrig model.Inbound
+	if err := database.GetDB().Where("id = ?", orig.Id).First(&gotOrig).Error; err != nil {
+		t.Fatal(err)
+	}
+	if gotOrig.Tag != "orig-in" {
+		t.Fatalf("original inbound overwritten by Save new with preset id: got tag %q", gotOrig.Tag)
+	}
+	var count int64
+	database.GetDB().Model(&model.Inbound{}).Count(&count)
+	if count != 2 {
+		t.Fatalf("inbound count = %d, want 2", count)
+	}
+}

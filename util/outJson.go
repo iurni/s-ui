@@ -2,6 +2,7 @@ package util
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/alireza0/s-ui/util/common"
 
@@ -344,8 +345,19 @@ func mieruOut(out *map[string]interface{}, inbound map[string]interface{}) {
 	if port, ok := (*out)["server_port"].(float64); !ok || port <= 0 {
 		delete(*out, "server_port")
 	}
-	if listenPorts, ok := inbound["listen_ports"].([]interface{}); ok && len(listenPorts) > 0 {
-		(*out)["server_ports"] = listenPorts
+	switch listenPorts := inbound["listen_ports"].(type) {
+	case string:
+		if s := strings.TrimSpace(listenPorts); s != "" {
+			(*out)["server_ports"] = []string{s}
+		}
+	case []interface{}:
+		if len(listenPorts) > 0 {
+			(*out)["server_ports"] = listenPorts
+		}
+	case []string:
+		if len(listenPorts) > 0 {
+			(*out)["server_ports"] = listenPorts
+		}
 	}
 	if transport, ok := inbound["transport"].(string); ok && transport != "" {
 		(*out)["transport"] = transport

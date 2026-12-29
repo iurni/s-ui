@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"runtime"
 	"strconv"
@@ -59,10 +60,9 @@ func (a *ApiService) getData(c *gin.Context) (interface{}, error) {
 	}
 	data["maintenance"] = maintenance
 
-	sysInfo := a.ServerService.GetSingboxInfo()
 	// A core stopped on purpose is not a failure to report; without this the
 	// panel raises the last log as an error on every poll of a quiet system.
-	if sysInfo["running"] == false && !maintenance {
+	if !a.ConfigService.IsCoreRunning() && !maintenance {
 		logs := a.ServerService.GetLogs("1", "debug")
 		if len(logs) > 0 {
 			data["lastLog"] = logs[0]
@@ -336,16 +336,37 @@ func (a *ApiService) Upgrade(c *gin.Context) {
 	jsonMsg(c, "update", err)
 }
 
+type onFirstWrite struct {
+	w      io.Writer
+	before func()
+	called bool
+}
+
+func (o *onFirstWrite) Write(p []byte) (int, error) {
+	if !o.called {
+		o.called = true
+		o.before()
+	}
+	return o.w.Write(p)
+}
+
 func (a *ApiService) GetDb(c *gin.Context) {
 	exclude := c.Query("exclude")
-	db, err := database.GetDb(exclude)
-	if err != nil {
-		jsonMsg(c, "", err)
+	dst := &onFirstWrite{
+		w: c.Writer,
+		before: func() {
+			c.Header("Content-Type", "application/octet-stream")
+			c.Header("Content-Disposition", "attachment; filename=s-ui_"+time.Now().Format("20060102-150405")+".db")
+		},
+	}
+	if err := database.WriteDb(dst, exclude); err != nil {
+		if !dst.called {
+			jsonMsg(c, "", err)
+		} else {
+			logger.Warning("failed streaming db backup:", err)
+		}
 		return
 	}
-	c.Header("Content-Type", "application/octet-stream")
-	c.Header("Content-Disposition", "attachment; filename=s-ui_"+time.Now().Format("20060102-150405")+".db")
-	c.Writer.Write(db)
 }
 
 func (a *ApiService) postActions(c *gin.Context) (string, json.RawMessage, error) {
@@ -465,7 +486,7 @@ func (a *ApiService) ResetTraffic(c *gin.Context) {
 		return
 	}
 	if len(inboundIds) > 0 {
-		err = a.InboundService.SyncInboundsUsers(inboundIds)
+		err = a.InboundService.SyncInboundsUsersWithRetry(inboundIds)
 	}
 	jsonMsg(c, "resetTraffic", err)
 }

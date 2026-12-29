@@ -100,10 +100,13 @@ func (t *SessionTracker) enterConnection(ctx context.Context, conn net.Conn, met
 	if !entersBeforeRouting(metadata) {
 		return ctx, conn, true
 	}
+	if !t.letInFast(metadata.Inbound, metadata.User) {
+		return ctx, conn, false
+	}
 	outerInbound, skipUser := enteredOuter(ctx, metadata.User)
 	session, readCounter, writeCounter := t.newSession(metadata, nil, nil, N.NetworkTCP, skipUser)
 	tracked := &sessionConn{
-		ExtendedConn:   bufio.NewInt64CounterConn(conn, readCounter, writeCounter),
+		ExtendedConn:   bufio.NewCounterConn(conn, readCounter, writeCounter),
 		tracker:        t,
 		session:        session,
 		billingInbound: outerInbound,
@@ -118,10 +121,13 @@ func (t *SessionTracker) enterPacketConnection(ctx context.Context, conn N.Packe
 	if !entersBeforeRouting(metadata) {
 		return ctx, conn, true
 	}
+	if !t.letInFast(metadata.Inbound, metadata.User) {
+		return ctx, conn, false
+	}
 	outerInbound, skipUser := enteredOuter(ctx, metadata.User)
 	session, readCounter, writeCounter := t.newSession(metadata, nil, nil, N.NetworkUDP, skipUser)
 	tracked := &sessionPacketConn{
-		PacketConn:     bufio.NewInt64CounterPacketConn(conn, readCounter, nil, writeCounter, nil),
+		PacketConn:     bufio.NewCounterPacketConn(conn, readCounter, writeCounter),
 		tracker:        t,
 		session:        session,
 		billingInbound: outerInbound,

@@ -459,3 +459,61 @@ func TestSetLoginsLeavesRemovedUser(t *testing.T) {
 		t.Fatalf("expected CloseUsers to cut the removed user, got %d", cut)
 	}
 }
+
+func TestRegistryAdmitAtomicAndNoLeakOnRejectedLogin(t *testing.T) {
+	registry := NewRegistry()
+	valid := Login{User: "alice", Credential: "secret"}
+	stale := Login{User: "alice", Credential: "old"}
+	registry.SetLogins([]Login{valid})
+
+	staleCloser := &fakeConn{}
+	if registry.Admit("src-stale", stale, staleCloser) {
+		t.Fatal("expected stale login to be rejected by Admit")
+	}
+	registry.access.Lock()
+	_, polluted := registry.sources["src-stale"]
+	registry.access.Unlock()
+	if polluted {
+		t.Fatal("expected rejected Admit not to pollute r.sources")
+	}
+
+	validCloser := &fakeConn{}
+	if !registry.Admit("src-valid", valid, validCloser) {
+		t.Fatal("expected valid login to be admitted")
+	}
+	registry.access.Lock()
+	e, ok := registry.sources["src-valid"]
+	registry.access.Unlock()
+	if !ok || e.user != "alice" || e.closer != validCloser {
+		t.Fatalf("expected src-valid bound to alice with closer, got ok=%v entry=%+v", ok, e)
+	}
+
+	// Block src-muted without closer, verify Admit rejects and does not overwrite.
+	registry.Bind("bob", "src-muted")
+	registry.CloseUsers(map[string]struct{}{"alice": {}})
+	if registry.Admit("src-muted", valid, validCloser) {
+		t.Fatal("expected muted source to be rejected by Admit")
+	}
+
+	// Replacing credential cuts admitted session.
+	if replaced := registry.SetLogins([]Login{{User: "alice", Credential: "new"}}); len(replaced) != 1 || replaced[0] != "alice" {
+		t.Fatalf("expected alice replaced, got %v", replaced)
+	}
+	if !validCloser.closed {
+		t.Fatal("expected admitted session to be closed on credential replacement")
+	}
+}
+
+func BenchmarkQuicStreamAdmit(b *testing.B) {
+	registry := NewRegistry()
+	login := Login{User: "alice", Credential: "secret"}
+	registry.SetLogins([]Login{login})
+	closer := &fakeConn{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !registry.Admit("1", login, closer) {
+			b.Fatal("expected Admit == true")
+		}
+	}
+}

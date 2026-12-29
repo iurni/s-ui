@@ -384,7 +384,6 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 		}
 	}
 	m.access.Lock()
-	defer m.access.Unlock()
 	if _, loaded = m.configured(tag); !loaded {
 		_, loaded = m.endpoint.Get(tag)
 	}
@@ -395,6 +394,7 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 		err = m.checkDependencies(outbound)
 	}
 	if err != nil {
+		m.access.Unlock()
 		if isLifecycle {
 			err = E.Append(err, m.scopes.close(lifecycle), func(err error) error {
 				return E.Cause(err, "close ", outboundName(outbound))
@@ -423,6 +423,7 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 			m.logger.Info("updated default outbound to ", outbound.Tag())
 		}
 	}
+	m.access.Unlock()
 	return nil
 }
 
@@ -432,16 +433,16 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 // default to whichever outbound is then first, and when Create refuses the new
 // outbound nothing brings the old one back.
 //
-// The new outbound is built while the old one is still untouched. The old one
-// is closed before the new one starts, because the two may need the same
-// resources, but it stays registered until the new one has started. If that
-// fails, the tag still resolves to the old outbound and to no other.
+// The new outbound is built and started while the old one stays untouched and
+// usable. Only after the map swap succeeds is the old outbound closed (outside
+// the lock), so a failed start leaves the old outbound alive rather than
+// permanently closed.
 func (m *OutboundManager) Replace(ctx context.Context, router adapter.Router, logger log.ContextLogger, oldTag string, tag string, outboundType string, options any) error {
 	if tag == "" {
 		return os.ErrInvalid
 	}
 	m.access.RLock()
-	old, found := m.outboundByTag[oldTag]
+	old, found := m.configured(oldTag)
 	m.access.RUnlock()
 	if !found {
 		return os.ErrInvalid
@@ -455,25 +456,28 @@ func (m *OutboundManager) Replace(ctx context.Context, router adapter.Router, lo
 		return E.New("outbound[", tag, "] depends on outbound[", oldTag, "], which it replaces")
 	}
 	replaceable := func() error {
-		if m.outboundByTag[oldTag] != old {
+		current, ok := m.configured(oldTag)
+		if !ok || current != old {
 			return E.New("outbound[", oldTag, "] changed while it was being replaced")
 		}
-		if _, loaded := m.outboundByTag[tag]; loaded && tag != oldTag {
-			return E.New("duplicate outbound tag: ", tag)
+		if tag != oldTag {
+			if _, loaded := m.configured(tag); loaded {
+				return E.New("duplicate outbound tag: ", tag)
+			}
 		}
-		return m.checkDependents(oldTag)
+		if _, loaded := m.endpoint.Get(tag); loaded {
+			return E.New("duplicate outbound/endpoint tag: ", tag)
+		}
+		if err := m.checkDependents(oldTag); err != nil {
+			return err
+		}
+		return m.checkDependencies(outbound)
 	}
 	m.access.RLock()
 	err = replaceable()
 	m.access.RUnlock()
 	if err != nil {
 		return err
-	}
-	if oldLifecycle, isLifecycle := old.(adapter.Lifecycle); isLifecycle {
-		err = m.scopes.close(oldLifecycle)
-		if err != nil {
-			return err
-		}
 	}
 	lifecycle, isLifecycle := outbound.(adapter.Lifecycle)
 	// Started outside the lock: starting looks the dependencies up again.
@@ -484,9 +488,9 @@ func (m *OutboundManager) Replace(ctx context.Context, router adapter.Router, lo
 		}
 	}
 	m.access.Lock()
-	defer m.access.Unlock()
 	err = replaceable()
 	if err != nil {
+		m.access.Unlock()
 		if isLifecycle {
 			err = E.Append(err, m.scopes.close(lifecycle), func(err error) error {
 				return E.Cause(err, "close ", outboundName(outbound))
@@ -501,6 +505,12 @@ func (m *OutboundManager) Replace(ctx context.Context, router adapter.Router, lo
 	if m.defaultOutbound == old || tag == m.defaultTag {
 		m.defaultOutbound = outbound
 		m.logger.Info("updated default outbound to ", outbound.Tag())
+	}
+	m.access.Unlock()
+	if oldLifecycle, isOldLifecycle := old.(adapter.Lifecycle); isOldLifecycle {
+		if closeErr := m.scopes.close(oldLifecycle); closeErr != nil {
+			m.logger.Warn("close replaced ", outboundName(old), ": ", closeErr)
+		}
 	}
 	return nil
 }

@@ -153,3 +153,20 @@ func TestExternalSubDropsPluginCert(t *testing.T) {
 		})
 	}
 }
+
+func TestGetExternalSubJSONWithTrailingNewline(t *testing.T) {
+	logger.InitLogger(logging.ERROR)
+	body := "\n  {\"outbounds\":[{\"type\":\"http\",\"tag\":\"n1\",\"server\":\"192.0.2.1\",\"server_port\":8080}]}  \r\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	got, err := GetExternalSub(srv.URL)
+	if err != nil {
+		t.Fatalf("GetExternalSub with trailing newline failed: %v", err)
+	}
+	if len(got) != 1 || got[0]["tag"] != "n1" {
+		t.Fatalf("got = %v, want single outbound n1", got)
+	}
+}

@@ -158,7 +158,10 @@ func (r *Registry) NewKey() string {
 }
 
 func (r *Registry) load(source string) *entry {
-	now := time.Now()
+	return r.loadAt(source, time.Now())
+}
+
+func (r *Registry) loadAt(source string, now time.Time) *entry {
 	e, loaded := r.sources[source]
 	if !loaded {
 		if now.Sub(r.swept) >= sweepInterval {
@@ -186,6 +189,35 @@ func (r *Registry) sweep(now time.Time) {
 			delete(r.blocked, source)
 		}
 	}
+}
+
+// Admit atomically verifies that source is allowed and login is current, and
+// binds login.User and tracks closer under a single lock acquisition. When
+// rejected, r.sources is left untouched.
+func (r *Registry) Admit(source string, login Login, closer io.Closer) bool {
+	now := time.Now()
+	r.access.Lock()
+	defer r.access.Unlock()
+	if source != "" {
+		if b, blocked := r.blocked[source]; blocked {
+			if now.Sub(b.at) > blockTimeout || (b.kick && now.Sub(b.at) > kickMuteWindow) {
+				delete(r.blocked, source)
+			} else {
+				return false
+			}
+		}
+	}
+	if _, ok := r.logins[login]; !ok {
+		return false
+	}
+	if source != "" && login.User != "" {
+		e := r.loadAt(source, now)
+		e.user = login.User
+		if closer != nil {
+			e.closer = closer
+		}
+	}
+	return true
 }
 
 // Bind records which user the session at source authenticated as. Called for
@@ -321,16 +353,12 @@ func CloseAll(closers []io.Closer, closed func(index int, err error)) {
 	if len(closers) == 0 {
 		return
 	}
+	finished := make([]atomic.Bool, len(closers))
 	var group sync.WaitGroup
 	for index, closer := range closers {
 		group.Go(func() {
-			if conn, ok := closer.(interface{ SetWriteDeadline(time.Time) error }); ok {
-				unblock := time.AfterFunc(closeTimeout, func() {
-					_ = conn.SetWriteDeadline(time.Now())
-				})
-				defer unblock.Stop()
-			}
 			err := closer.Close()
+			finished[index].Store(true)
 			if closed != nil {
 				closed(index, err)
 			}
@@ -346,6 +374,15 @@ func CloseAll(closers []io.Closer, closed func(index int, err error)) {
 	select {
 	case <-done:
 	case <-timeout.C:
+		now := time.Now()
+		for index, closer := range closers {
+			if finished[index].Load() {
+				continue
+			}
+			if conn, ok := closer.(interface{ SetWriteDeadline(time.Time) error }); ok {
+				_ = conn.SetWriteDeadline(now)
+			}
+		}
 	}
 }
 

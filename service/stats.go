@@ -1,7 +1,9 @@
 package service
 
 import (
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,9 +54,10 @@ func (s *StatsService) SaveStatsCheckDeplete(enableTraffic bool, bucketSeconds i
 	// traffic first, and the core keeps those counters until they are collected.
 	drained := corePtr.DrainTraffic()
 	db := database.GetDB()
-	policy := loadBillingPolicy(db)
+	mode, nicFilter := loadBillingSettings(db)
+	policy := loadBillingPolicyWithMode(db, mode, len(drained.UserSamples) > 0)
 	billed, rawUserTotal, billedUserTotal := applyTrafficBilling(drained, policy)
-	recordCalibrationSample(db, rawUserTotal, billedUserTotal)
+	recordCalibrationSampleWithFilter(db, nicFilter, rawUserTotal, billedUserTotal, false)
 	return s.saveDrained(billed, enableTraffic, bucketSeconds)
 }
 
@@ -71,9 +74,10 @@ func (s *StatsService) saveStoppedStats(box *core.Box) error {
 		return nil
 	}
 	db := database.GetDB()
-	policy := loadBillingPolicy(db)
+	mode, nicFilter := loadBillingSettings(db)
+	policy := loadBillingPolicyWithMode(db, mode, len(drained.UserSamples) > 0)
 	billed, rawUserTotal, billedUserTotal := applyTrafficBilling(drained, policy)
-	recordCalibrationSample(db, rawUserTotal, billedUserTotal)
+	recordCalibrationSampleWithFilter(db, nicFilter, rawUserTotal, billedUserTotal, true)
 	if len(billed) == 0 {
 		return nil
 	}
@@ -143,7 +147,7 @@ func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bu
 
 	// Aggregate per-resource so each active inbound/outbound/user is reported
 	// online once (a tag may now appear in both directions), and each user's
-	// up+down collapse into a single UPDATE.
+	// up+down collapse into a single batched UPDATE.
 	type traffic struct{ up, down int64 }
 	userTraffic := map[string]*traffic{}
 	seenInbound := map[string]bool{}
@@ -175,29 +179,45 @@ func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bu
 		}
 	}
 
+	type userDelta struct {
+		name string
+		up   int64
+		down int64
+	}
+	userDeltas := make([]userDelta, 0, len(userTraffic))
 	updatedUsers := make([]string, 0, len(userTraffic))
 	for name, t := range userTraffic {
 		updatedUsers = append(updatedUsers, name)
-		update := map[string]interface{}{"online_at": now}
-		if t.up > 0 {
-			update["up"] = gorm.Expr("up + ?", t.up)
+		userDeltas = append(userDeltas, userDelta{name: name, up: t.up, down: t.down})
+	}
+	for chunk := range slices.Chunk(userDeltas, clientUpdateBatch) {
+		var sb strings.Builder
+		sb.WriteString("WITH batch(name, du, dd) AS (VALUES ")
+		args := make([]any, 0, len(chunk)*3+1)
+		for i, u := range chunk {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString("(?,?,?)")
+			args = append(args, u.name, u.up, u.down)
 		}
-		if t.down > 0 {
-			update["down"] = gorm.Expr("down + ?", t.down)
-		}
-		err = tx.Model(model.Client{}).Where("name = ?", name).Updates(update).Error
-		if err != nil {
+		sb.WriteString(") UPDATE clients SET online_at = ?, up = COALESCE(up, 0) + batch.du, down = COALESCE(down, 0) + batch.dd FROM batch WHERE clients.name = batch.name")
+		args = append(args, now)
+		if err = tx.Exec(sb.String(), args...).Error; err != nil {
 			return false, err
 		}
 	}
 
-	var depletedCount int64
-	if len(updatedUsers) > 0 {
-		_ = tx.Model(&model.Client{}).
-			Where("enable = true AND volume > 0 AND up + down > volume AND name IN ?", updatedUsers).
-			Count(&depletedCount).Error
+	for chunk := range slices.Chunk(updatedUsers, clientUpdateBatch) {
+		var one int
+		if qErr := tx.Raw(
+			"SELECT 1 FROM clients WHERE enable = 1 AND volume > 0 AND up + down > volume AND name IN ? LIMIT 1",
+			chunk,
+		).Scan(&one).Error; qErr == nil && one == 1 {
+			hasDepleted = true
+			break
+		}
 	}
-	hasDepleted = depletedCount > 0
 
 	if !enableTraffic {
 		return hasDepleted, nil
@@ -226,9 +246,12 @@ func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bu
 	return hasDepleted, nil
 }
 
-// Rows per INSERT, well under SQLite's 32766 bound variables at 5 per row, so
+// Rows per INSERT / UPDATE batch, well under SQLite's 32766 bound variables so
 // a server with thousands of active users still saves in one cycle.
-const statsInsertBatch = 1000
+const (
+	statsInsertBatch  = 1000
+	clientUpdateBatch = 500
+)
 
 // mergeStats folds rows of the same (resource, tag, direction) into one. Every
 // row is stamped with the current bucket before the insert, so nothing is lost.
@@ -253,9 +276,6 @@ func mergeStats(rows []model.Stats) []model.Stats {
 }
 
 func (s *StatsService) GetStats(resource string, tag string, limit int, start int64, end int64) (any, error) {
-	var err error
-	var result []model.Stats
-
 	// Custom range when both start and end are provided, otherwise the last
 	// `limit` hours up to now.
 	var startTime, endTime int64
@@ -264,16 +284,6 @@ func (s *StatsService) GetStats(resource string, tag string, limit int, start in
 	} else {
 		endTime = time.Now().Unix()
 		startTime = endTime - (int64(limit) * 3600)
-	}
-
-	db := database.GetDB()
-	resources := []string{resource}
-	if resource == "endpoint" {
-		resources = []string{"inbound", "outbound"}
-	}
-	err = db.Model(model.Stats{}).Where("resource in ? AND tag = ? AND date_time > ? AND date_time <= ?", resources, tag, startTime, endTime).Order("date_time ASC").Scan(&result).Error
-	if err != nil {
-		return nil, err
 	}
 
 	bucketSeconds, _ := (&SettingService{}).GetStatsBucketSeconds()
@@ -287,8 +297,41 @@ func (s *StatsService) GetStats(resource string, tag string, limit int, start in
 	if numBuckets < 1 {
 		numBuckets = 1
 	}
+	bucketSpan := (endTime - startTime) / int64(numBuckets)
+	if bucketSpan == 0 {
+		bucketSpan = 1
+	}
 
-	return s.downsampleStats(result, startTime, endTime, numBuckets), nil
+	db := database.GetDB()
+	resources := []string{resource}
+	if resource == "endpoint" {
+		resources = []string{"inbound", "outbound"}
+	}
+
+	var rows []struct {
+		Bucket int64
+		Up     int64
+		Down   int64
+	}
+	err := db.Raw(
+		`SELECT MIN(MAX((date_time - ?) / ?, 0), ?) AS bucket,
+		        SUM(CASE WHEN direction != 0 THEN traffic ELSE 0 END) AS up,
+		        SUM(CASE WHEN direction != 0 THEN 0 ELSE traffic END) AS down
+		 FROM stats
+		 WHERE resource IN ? AND tag = ? AND date_time > ? AND date_time <= ?
+		 GROUP BY bucket`,
+		startTime, bucketSpan, int64(numBuckets)-1,
+		resources, tag, startTime, endTime,
+	).Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+
+	result := make(map[int64][]int64, len(rows))
+	for _, r := range rows {
+		result[r.Bucket] = []int64{r.Up, r.Down}
+	}
+	return map[string]any{"stats": result, "startTime": startTime, "bucketSpan": bucketSpan, "numBuckets": numBuckets}, nil
 }
 
 func (s *StatsService) downsampleStats(stats []model.Stats, startTime, endTime int64, numBuckets int) any {

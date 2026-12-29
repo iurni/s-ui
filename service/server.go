@@ -12,13 +12,14 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/alireza0/s-ui/config"
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
-	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 
 	"github.com/sagernet/sing-box/common/tls"
@@ -31,6 +32,21 @@ import (
 )
 
 type ServerService struct{}
+
+func readRuntimeMem() (alloc uint64, sys uint64) {
+	samples := [2]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+	}
+	metrics.Read(samples[:])
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		alloc = samples[0].Value.Uint64()
+	}
+	if samples[1].Value.Kind() == metrics.KindUint64 {
+		sys = samples[1].Value.Uint64()
+	}
+	return alloc, sys
+}
 
 // singboxVersion is the sing-box module this binary was built with. The core is
 // linked in rather than run as a separate binary, so it is fixed for the life
@@ -87,12 +103,13 @@ func (s *ServerService) GetStatus(request string) *map[string]interface{} {
 
 func (s *ServerService) GetCpuPercent() float64 {
 	percents, err := cpu.Percent(0, false)
-	if err != nil {
-		logger.Warning("get cpu percent failed:", err)
+	if err != nil || len(percents) == 0 {
+		if err != nil {
+			logger.Warning("get cpu percent failed:", err)
+		}
 		return 0
-	} else {
-		return percents[0]
 	}
+	return percents[0]
 }
 
 func (s *ServerService) GetMemInfo() map[string]interface{} {
@@ -168,12 +185,14 @@ func (s *ServerService) GetNetInfo() map[string]interface{} {
 }
 
 func (s *ServerService) GetSingboxInfo() map[string]interface{} {
-	var rtm runtime.MemStats
-	runtime.ReadMemStats(&rtm)
+	alloc, _ := readRuntimeMem()
 	// One GetInstance, then a nil check. Reading IsRunning and dereferencing
 	// GetInstance separately let a stop land in between, and this is the
 	// endpoint the dashboard polls every few seconds.
-	box := corePtr.GetInstance()
+	var box *core.Box
+	if corePtr != nil {
+		box = corePtr.GetInstance()
+	}
 	isRunning := box != nil
 	uptime := uint32(0)
 	if isRunning {
@@ -183,44 +202,46 @@ func (s *ServerService) GetSingboxInfo() map[string]interface{} {
 		"running": isRunning,
 		"stats": map[string]interface{}{
 			"NumGoroutine": uint32(runtime.NumGoroutine()),
-			"Alloc":        rtm.Alloc,
+			"Alloc":        alloc,
 			"Uptime":       uptime,
 		},
 	}
 }
 
+func classifyInterfaceAddrs(netInterfaces []net.InterfaceStat) (ipv4 []string, ipv6 []string) {
+	ipv4 = make([]string, 0)
+	ipv6 = make([]string, 0)
+	for i := 0; i < len(netInterfaces); i++ {
+		if len(netInterfaces[i].Flags) > 2 && netInterfaces[i].Flags[0] == "up" && netInterfaces[i].Flags[1] != "loopback" {
+			for _, address := range netInterfaces[i].Addrs {
+				if strings.Contains(address.Addr, ".") {
+					ipv4 = append(ipv4, address.Addr)
+				} else if address.Addr != "" && !strings.HasPrefix(strings.ToLower(address.Addr), "fe80:") {
+					ipv6 = append(ipv6, address.Addr)
+				}
+			}
+		}
+	}
+	return ipv4, ipv6
+}
+
 func (s *ServerService) GetSystemInfo() map[string]interface{} {
 	info := make(map[string]interface{}, 0)
-	var rtm runtime.MemStats
-	runtime.ReadMemStats(&rtm)
+	_, sys := readRuntimeMem()
 
-	info["appMem"] = rtm.Sys
+	info["appMem"] = sys
 	info["appThreads"] = uint32(runtime.NumGoroutine())
 	cpuInfo, err := cpu.Info()
-	if err == nil {
+	if err == nil && len(cpuInfo) > 0 {
 		info["cpuType"] = cpuInfo[0].ModelName
 	}
 	info["cpuCount"] = runtime.NumCPU()
 	info["hostName"], _ = os.Hostname()
 	info["appVersion"] = config.GetVersion()
 	info["coreVersion"] = singboxVersion
-	ipv4 := make([]string, 0)
-	ipv6 := make([]string, 0)
 	// get ip address
 	netInterfaces, _ := net.Interfaces()
-	for i := 0; i < len(netInterfaces); i++ {
-		if len(netInterfaces[i].Flags) > 2 && netInterfaces[i].Flags[0] == "up" && netInterfaces[i].Flags[1] != "loopback" {
-			addrs := netInterfaces[i].Addrs
-
-			for _, address := range addrs {
-				if strings.Contains(address.Addr, ".") {
-					ipv4 = append(ipv4, address.Addr)
-				} else if address.Addr[0:6] != "fe80::" {
-					ipv6 = append(ipv6, address.Addr)
-				}
-			}
-		}
-	}
+	ipv4, ipv6 := classifyInterfaceAddrs(netInterfaces)
 	info["ipv4"] = ipv4
 	info["ipv6"] = ipv6
 	info["bootTime"], _ = host.BootTime()
@@ -358,29 +379,37 @@ func (s *ServerService) generateWireGuardKey(pk string) []string {
 }
 
 func (s *ServerService) GetDatabaseInfo() map[string]int64 {
-	info := make(map[string]int64, 0)
 	db := database.GetDB()
 	if db == nil {
 		return nil
 	}
 
-	var clientsCount, inboundsCount, outboundsCount, servicesCount, endpointsCount, clientUp, clientDown int64
+	var stats struct {
+		Clients    int64
+		Inbounds   int64
+		Outbounds  int64
+		Services   int64
+		Endpoints  int64
+		ClientUp   int64
+		ClientDown int64
+	}
+	db.Raw(`SELECT
+		COUNT(*) AS clients,
+		COALESCE(SUM(up + total_up), 0) AS client_up,
+		COALESCE(SUM(down + total_down), 0) AS client_down,
+		(SELECT COUNT(*) FROM inbounds) AS inbounds,
+		(SELECT COUNT(*) FROM outbounds) AS outbounds,
+		(SELECT COUNT(*) FROM services) AS services,
+		(SELECT COUNT(*) FROM endpoints) AS endpoints
+	FROM clients`).Scan(&stats)
 
-	db.Model(&model.Client{}).Count(&clientsCount)
-	db.Model(&model.Inbound{}).Count(&inboundsCount)
-	db.Model(&model.Outbound{}).Count(&outboundsCount)
-	db.Model(&model.Service{}).Count(&servicesCount)
-	db.Model(&model.Endpoint{}).Count(&endpointsCount)
-	db.Model(&model.Client{}).Select("COALESCE(SUM(up+total_up),0)").Scan(&clientUp)
-	db.Model(&model.Client{}).Select("COALESCE(SUM(down+total_down),0)").Scan(&clientDown)
-
-	info["clients"] = clientsCount
-	info["inbounds"] = inboundsCount
-	info["outbounds"] = outboundsCount
-	info["services"] = servicesCount
-	info["endpoints"] = endpointsCount
-	info["clientUp"] = clientUp
-	info["clientDown"] = clientDown
-
-	return info
+	return map[string]int64{
+		"clients":    stats.Clients,
+		"inbounds":   stats.Inbounds,
+		"outbounds":  stats.Outbounds,
+		"services":   stats.Services,
+		"endpoints":  stats.Endpoints,
+		"clientUp":   stats.ClientUp,
+		"clientDown": stats.ClientDown,
+	}
 }

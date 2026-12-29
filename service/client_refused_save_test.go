@@ -89,6 +89,7 @@ func TestRefusedClientSaveGivesTheCoreItsUsersBack(t *testing.T) {
 			t.Fatalf("new inbound %v: %v", inbound["tag"], err)
 		}
 	}
+	mustFinish(t, "initial core start", detached.Wait)
 	box := corePtr.GetInstance()
 	if box == nil {
 		t.Fatal("the core did not start")

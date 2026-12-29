@@ -36,12 +36,13 @@ func TestEditOfEndpointHeldByRouteRestartsCore(t *testing.T) {
 		_, err := s.Save("endpoints", act, data, "", "admin", "", "")
 		return err
 	}
-	// No core runs yet: the first save starts it, and the route needs exit
+	// No core runs yet: the first save starts it asynchronously, and the route needs exit
 	for _, tag := range []string{"exit", "other"} {
 		if err := save("new", endpoint(0, tag, 1420, key)); err != nil {
 			t.Fatalf("new endpoint %s: %v", tag, err)
 		}
 	}
+	mustFinish(t, "initial core start", detached.Wait)
 	box := corePtr.GetInstance()
 	if box == nil {
 		t.Fatal("the core did not start")
